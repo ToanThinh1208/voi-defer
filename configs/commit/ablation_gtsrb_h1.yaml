@@ -1,0 +1,4 @@
+# Ablation example: RAC looks only one observation ahead.
+inherit: gtsrb.yaml
+policy:
+  horizon: 1

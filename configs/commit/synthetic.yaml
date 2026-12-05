@@ -1,0 +1,15 @@
+inherit: base.yaml
+dataset: synthetic
+data: /tmp/commit_synthetic
+seeds: [17]
+backbones: [resnet18]
+synthetic: {n_tracks_per_class: 24, n_classes: 4, n_frames: 12, seed: 0}
+sequence: {min_frames: 5, max_frames: 12, min_tracks_per_class: 4}
+cache: {size: 48, pad: 0.3, min_context_px: 8}
+train: {epochs: 25, patience: 6, pretrained: false, amp: false}
+backbone_overrides:
+  resnet18: {size: 48, bs: 32}
+evaluate:
+  budgets: [1.5, 2, 3]
+  auc_max_calls: 6
+  bootstrap: 200

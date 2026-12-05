@@ -1,0 +1,11 @@
+inherit: base.yaml
+dataset: lisa_sign
+sequence:
+  min_tracks_per_class: 10
+lisa:
+  min_frame_gap: 3
+  target_frame_gap: 10
+  min_tracks_per_class: 6
+  exclude_on_another_road: true
+  exclude_occluded: false
+  min_roi_side_px: 4
