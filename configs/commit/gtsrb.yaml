@@ -1,0 +1,6 @@
+inherit: base.yaml
+dataset: gtsrb
+seeds: [17, 29, 42, 53, 71]
+cache:
+  size: 64                 # GTSRB images are already tight crops (median ~ 40 px)
+  pad: 0.0

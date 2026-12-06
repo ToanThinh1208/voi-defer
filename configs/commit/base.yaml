@@ -1,0 +1,42 @@
+# Direction A — "when to commit" on approaching traffic objects. Shared defaults.
+seeds: [17, 29, 42]
+backbones: [resnet18, mobilenetv3, efficientnet_b0, resnet50, convnext_tiny, vit_small]
+
+sequence:
+  min_frames: 5            # shorter tracks are dropped
+  max_frames: 30           # longer tracks are uniformly subsampled (first and last kept)
+  min_tracks_per_class: 6
+  dedup_pixels: true
+
+cache:
+  size: 96                 # crops stored once at 96x96; each backbone resizes to its input
+  pad: 0.15
+  min_context_px: 16
+
+split:
+  outer_folds: 3
+  seed: 17
+  policy_fraction: 0.30    # training tracks reserved for fitting/calibrating policies
+  val_fraction: 0.15
+  crossfit_k: 0            # >0: K extra backbone fits, every training track becomes policy data
+
+train:
+  epochs: 20
+  patience: 4
+  label_smoothing: 0.05
+  amp: true
+  pretrained: true
+
+policy:
+  aggregate: mean          # evidence = cumulative mean of logits (ablate: last, ema)
+  horizon: 5               # RAC looks this many observations ahead
+  learned: [cn, cn+geo, rac, rac+geo, rac-logit+geo]
+
+evaluate:
+  budgets: [1.5, 2, 3, 4, 6, 8]
+  auc_max_calls: 12
+  match_end_ratio: 0.99    # latency needed to reach 99% of the wait-until-last accuracy
+  ours: rac+geo
+  baselines: [margin, confidence, stable, fixed, cn+geo]
+  ablations: [[rac+geo, rac], [cn+geo, cn], [rac+geo, rac-logit+geo]]
+  bootstrap: 2000

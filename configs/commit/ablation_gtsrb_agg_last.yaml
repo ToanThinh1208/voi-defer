@@ -1,0 +1,6 @@
+# Ablation example: evidence = current frame only. Run:
+#   python -m commit.run evaluate --config configs/commit/ablation_gtsrb_agg_last.yaml \
+#          --out <gtsrb out> --eval-name eval_agg_last
+inherit: gtsrb.yaml
+policy:
+  aggregate: last

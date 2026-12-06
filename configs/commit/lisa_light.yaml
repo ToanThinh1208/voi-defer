@@ -1,0 +1,16 @@
+inherit: base.yaml
+dataset: lisa_light
+cache:
+  pad: 0.25                # lights are thin: keep some housing context
+lisa:
+  min_frame_gap: 5
+  target_frame_gap: 15
+  min_tracks_per_class: 6
+  exclude_state_transition_tracks: true
+  annotation_mode: box
+  min_roi_side_px: 4
+  track_association: auto
+  track_max_frame_gap: 3
+  track_min_iou: 0.15
+  track_max_norm_dist: 1.25
+  track_max_px_per_frame: 45.0

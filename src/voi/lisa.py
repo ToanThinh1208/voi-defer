@@ -1076,6 +1076,21 @@ def _scan_lisa_common(
             "lighting_condition": str(entry["lighting_condition"]),
             "source_split": str(entry["source_split"]),
         })
+        # Optional hook used by src/commit (direction A): expose every annotated frame of a kept track.
+        _seq_sink = (cfg or {}).get("_sequence_sink")
+        if isinstance(_seq_sink, list):
+            _seq_sink.append({
+                "track_id": tid,
+                "frames": entry["frames"],
+                "root": root,
+                "by_rel": by_rel,
+                "by_name": by_name,
+                "hash_cache": hash_cache,
+                "min_roi_side_px": float(min_roi_side_px),
+                "origin_file": str(entry["origin_file"]),
+                "origin_track": str(entry["origin_track"]),
+                "lighting_condition": str(entry["lighting_condition"]),
+            })
 
     cand_df = pd.DataFrame(candidate_rows)
     if cand_df.empty:

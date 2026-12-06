@@ -1,0 +1,308 @@
+"""Command line entry point for direction A.
+
+    PYTHONPATH=src python -m commit.run prepare  --config configs/commit/gtsrb.yaml --data <root> --out <dir>
+    PYTHONPATH=src python -m commit.run train    --config ... --out <dir> [--backbones a,b] [--seeds 17,29] \
+                                                 [--shard 0 --num-shards 2] [--device cuda:0]
+    PYTHONPATH=src python -m commit.run evaluate --config ... --out <dir>
+    PYTHONPATH=src python -m commit.run benchmark --config ... --out <dir> --device cuda:0
+    PYTHONPATH=src python -m commit.run all      --config configs/commit/synthetic.yaml --out /tmp/smoke --device cpu
+
+Every step is resumable: finished jobs are skipped.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from . import cache, evaluate, models, policies, sequences, splits
+
+
+# --------------------------------------------------------------------------------------
+# config
+# --------------------------------------------------------------------------------------
+def _merge(a: dict, b: dict) -> dict:
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_config(path: str) -> dict:
+    p = Path(path)
+    cfg = yaml.safe_load(p.read_text()) or {}
+    if "inherit" in cfg:
+        base = load_config(str(p.parent / cfg.pop("inherit")))
+        cfg = _merge(base, cfg)
+    return cfg
+
+
+def _csv(s: str | None, cast=str):
+    return [cast(x) for x in s.split(",")] if s else None
+
+
+# --------------------------------------------------------------------------------------
+# prepare
+# --------------------------------------------------------------------------------------
+def prepare(cfg: dict, data: str, out: Path, workers: int) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    fp = out / "frames.parquet"
+    if fp.is_file():
+        frames = pd.read_parquet(fp)
+    else:
+        t0 = time.time()
+        frames = sequences.build_frames(cfg["dataset"], Path(data), cfg)
+        frames.to_parquet(fp, index=False)
+        print(f"[prepare] {len(frames)} frames, {frames.track_id.nunique()} tracks "
+              f"({time.time() - t0:.0f}s)")
+    tracks = sequences.tracks_table(frames)
+    sp = splits.assign_splits(tracks, cfg)
+    sp.to_csv(out / "splits.csv", index=False)
+    crop_path = cache.build_cache(frames, cfg, out, workers=workers)
+    summary = {
+        "dataset": cfg["dataset"], "frames": int(len(frames)), "tracks": int(len(tracks)),
+        "groups": int(tracks.group_id.nunique()), "classes": int(tracks.class_id.nunique()),
+        "frames_per_track": tracks.n_frames.describe().round(2).to_dict(),
+        "log_area_growth_median": float(
+            frames.groupby("track_id").log_area.agg(lambda s: s.iloc[-1] - s.iloc[0]).median()),
+        "tracks_per_fold": sp.outer_fold.value_counts().sort_index().to_dict(),
+        "crops": crop_path.name,
+        "class_mapping": dict(enumerate(sorted(frames.class_name.unique()))),
+    }
+    models.save_json(summary, out / "data_summary.json")
+    print(json.dumps(summary, indent=2, default=str))
+
+
+def _load_prepared(out: Path):
+    frames = pd.read_parquet(out / "frames.parquet")
+    sp = pd.read_csv(out / "splits.csv")
+    crops_name = json.loads((out / "data_summary.json").read_text())["crops"]
+    crops = np.load(out / crops_name, mmap_mode="r")
+    return frames, sp, crops
+
+
+# --------------------------------------------------------------------------------------
+# train + infer
+# --------------------------------------------------------------------------------------
+def job_list(cfg, sp, backbones, seeds):
+    jobs = []
+    for bb in backbones:
+        for s in seeds:
+            for f in range(int(cfg["split"]["outer_folds"])):
+                for j in splits.training_runs(sp, f, cfg):
+                    jobs.append((bb, s, f, j))
+    return jobs
+
+
+def train(cfg, out: Path, backbones, seeds, shard, num_shards, device):
+    frames, sp, crops = _load_prepared(out)
+    n_cls = int(frames.class_id.max()) + 1
+    jobs = job_list(cfg, sp, backbones, seeds)
+    mine = [j for i, j in enumerate(jobs) if i % num_shards == shard]
+    print(f"[train] {len(mine)}/{len(jobs)} jobs on shard {shard} ({device})")
+    for bb, s, f, j in mine:
+        d = out / "logits" / bb / f"seed{s}" / f"fold{f}"
+        done = d / f"{j['name']}.npz"
+        if done.is_file():
+            continue
+        d.mkdir(parents=True, exist_ok=True)
+        t0 = time.time()
+        model = models.train_backbone(bb, crops, frames, j["train"], j["val"], n_cls, cfg,
+                                      seed=s + 1000 * f, device=device)
+        arrays = {}
+        for part, ids in j["infer"].items():
+            rows, lg = models.infer_logits(model, bb, crops, frames, ids, cfg, device)
+            arrays[f"{part}_rows"], arrays[f"{part}_logits"] = rows, lg.astype(np.float32)
+        np.savez_compressed(done.with_suffix(".tmp.npz"), **arrays)
+        done.with_suffix(".tmp.npz").rename(done)
+        models.save_json({"backbone": bb, "seed": s, "fold": f, "job": j["name"],
+                          "n_train_tracks": len(j["train"]), "n_val_tracks": len(j["val"]),
+                          "best_val_frame_acc": getattr(model, "best_val_acc", None),
+                          "minutes": (time.time() - t0) / 60}, d / f"{j['name']}.json")
+        print(f"[train] done {bb} seed={s} fold={f} {j['name']} in {(time.time() - t0) / 60:.1f} min")
+        del model
+
+
+def benchmark(cfg, out: Path, backbones, device):
+    frames = pd.read_parquet(out / "frames.parquet")
+    n_cls = int(frames.class_id.max()) + 1
+    rows = [models.throughput(bb, n_cls, cfg, device) for bb in backbones]
+    pd.DataFrame(rows).to_csv(out / "backbone_cost.csv", index=False)
+    print(pd.DataFrame(rows).to_string(index=False))
+
+
+# --------------------------------------------------------------------------------------
+# evaluate
+# --------------------------------------------------------------------------------------
+def _collect(out: Path, frames, part: str, bb: str, seed: int, fold: int):
+    d = out / "logits" / bb / f"seed{seed}" / f"fold{fold}"
+    rows, logits = [], []
+    for f in sorted(d.glob("*.npz")):
+        z = np.load(f)
+        if f"{part}_rows" in z:
+            rows.append(z[f"{part}_rows"])
+            logits.append(z[f"{part}_logits"])
+    if not rows:
+        return None
+    return np.concatenate(rows), np.concatenate(logits)
+
+
+def evaluate_all(cfg, out: Path, backbones, seeds, eval_name: str = "eval"):
+    frames, sp, _ = _load_prepared(out)
+    e_cfg = cfg.get("evaluate", {})
+    budgets = [float(b) for b in e_cfg.get("budgets", [1.5, 2, 3, 4, 6, 8])]
+    grid = list(np.round(np.arange(1.0, float(e_cfg.get("auc_max_calls", 12)) + 1e-9, 0.5), 2))
+    all_budgets = sorted(set(budgets) | set(grid))
+    pol = ["fixed", "confidence", "margin", "stable"] + policies.learned_policies(cfg)
+    acc_ratio = float(e_cfg.get("match_end_ratio", 0.99))
+    ev = out / eval_name
+    ev.mkdir(exist_ok=True)
+    per_track, summaries, headroom = [], [], []
+    for bb in backbones:
+        for s in seeds:
+            for f in range(int(cfg["split"]["outer_folds"])):
+                tr = _collect(out, frames, "policy", bb, s, f)
+                te = _collect(out, frames, "test", bb, s, f)
+                if tr is None or te is None:
+                    print(f"[evaluate] missing logits {bb} seed={s} fold={f}; skipped")
+                    continue
+                st_tr = policies.build_steps(frames, tr[0], tr[1], cfg)
+                st_te = policies.build_steps(frames, te[0], te[1], cfg)
+                pt, sm = evaluate.run_policies(st_tr, st_te, pol, all_budgets, acc_ratio, seed=s)
+                for df in (pt, sm):
+                    df["backbone"], df["seed"], df["fold"] = bb, s, f
+                per_track.append(pt)
+                summaries.append(sm)
+                # headroom: accuracy of the aggregated and single-frame prediction vs position
+                h = st_te.assign(pos=np.round(st_te["t"] / np.maximum(st_te["T"] - 1, 1), 1))
+                h = h.groupby("pos").agg(acc_agg=("correct", "mean"),
+                                         acc_frame=("correct_cur", "mean")).reset_index()
+                h["backbone"], h["seed"], h["fold"] = bb, s, f
+                headroom.append(h)
+    if not per_track:
+        raise RuntimeError("no logits found; run `train` first")
+    per_track = pd.concat(per_track, ignore_index=True)
+    per_track["operating_point"] = per_track["operating_point"].astype(str)
+    per_track.to_parquet(ev / "per_track.parquet", index=False)
+    pd.concat(summaries).to_csv(ev / "calibration_summary.csv", index=False)
+    pd.concat(headroom).groupby(["backbone", "pos"])[["acc_agg", "acc_frame"]].mean().reset_index() \
+        .to_csv(ev / "headroom_by_position.csv", index=False)
+
+    table = evaluate.pooled_table(per_track)
+    table.to_csv(ev / "budget_table.csv", index=False)
+    grid_pts = [f"B={b:g}" for b in grid]
+    auc = evaluate.auc_budget(per_track, grid_pts)
+    auc.to_csv(ev / "auc_table.csv", index=False)
+
+    groups = sp.set_index("track_id")["group_id"]
+    ours = e_cfg.get("ours", "rac+geo")
+    contrasts = []
+    pairs = [(ours, b) for b in e_cfg.get("baselines", ["margin", "confidence", "stable", "fixed", "cn+geo"])]
+    pairs += [tuple(p) for p in e_cfg.get("ablations", [["rac+geo", "rac"], ["cn+geo", "cn"],
+                                                        ["rac+geo", "rac-logit+geo"]])]
+    n_boot = int(e_cfg.get("bootstrap", 2000))
+    for bb in backbones:
+        pb = per_track[per_track["backbone"] == bb]
+        if pb.empty:
+            continue
+        for a, b in pairs:
+            r = evaluate.auc_bootstrap(pb, groups, a, b, grid_pts, n_boot)
+            if r:
+                contrasts.append({"backbone": bb, **r})
+            for B in budgets:
+                r = evaluate.paired_bootstrap(pb, groups, a, b, f"B={B:g}", "correct", n_boot)
+                if r:
+                    contrasts.append({"backbone": bb, **r})
+            r = evaluate.paired_bootstrap(pb, groups, a, b, "match_end", "calls", n_boot)
+            if r:
+                contrasts.append({"backbone": bb, **r})
+    pd.DataFrame(contrasts).to_csv(ev / "contrasts.csv", index=False)
+    _figures(table, grid_pts, ev, pd.concat(headroom))
+    _report(cfg, table, auc, pd.DataFrame(contrasts), budgets, ev)
+    print(f"[evaluate] wrote {ev}")
+
+
+def _figures(table, grid_pts, ev, headroom):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    bbs = sorted(table["backbone"].unique())
+    fig, axes = plt.subplots(1, len(bbs), figsize=(4.2 * len(bbs), 3.4), squeeze=False)
+    for ax, bb in zip(axes[0], bbs):
+        t = table[(table.backbone == bb) & table.operating_point.isin(grid_pts)]
+        for p, g in t.groupby("policy"):
+            g = g.sort_values("calls")
+            ax.plot(g["calls"], g["accuracy"], marker=".", lw=2.2 if "rac" in p else 1.2, label=p)
+        ax.set_title(bb)
+        ax.set_xlabel("mean classifier calls per track")
+        ax.set_ylabel("accuracy (%)")
+        ax.grid(alpha=0.3)
+    axes[0][-1].legend(fontsize=7, loc="lower right")
+    fig.tight_layout()
+    fig.savefig(ev / "fig_accuracy_latency.png", dpi=180)
+    plt.close(fig)
+
+    h = headroom.groupby(["backbone", "pos"])["acc_agg"].mean().reset_index()
+    fig, ax = plt.subplots(figsize=(4.5, 3.4))
+    for bb, g in h.groupby("backbone"):
+        ax.plot(g["pos"], 100 * g["acc_agg"], marker="o", label=bb)
+    ax.set_xlabel("position in track (0 = first view, 1 = last)")
+    ax.set_ylabel("accuracy of aggregated evidence (%)")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(ev / "fig_headroom.png", dpi=180)
+    plt.close(fig)
+
+
+def _report(cfg, table, auc, contrasts, budgets, ev):
+    lines = [f"# Direction A results — {cfg['dataset']}", ""]
+    lines += ["## Area under the calibrated accuracy-latency curve (AUC-B, %)", "",
+              auc.sort_values(["backbone", "auc_b"], ascending=[True, False]).round(2).to_markdown(index=False), ""]
+    pts = [f"B={b:g}" for b in budgets] + ["match_end"]
+    t = table[table.operating_point.isin(pts)].round(2)
+    lines += ["## Accuracy at matched latency budgets (thresholds calibrated on policy tracks)", "",
+              t.to_markdown(index=False), ""]
+    if not contrasts.empty:
+        lines += ["## Paired cluster-bootstrap contrasts (accuracy in pp; calls for match_end)", "",
+                  contrasts.round(3).to_markdown(index=False), ""]
+    (ev / "summary.md").write_text("\n".join(lines))
+
+
+# --------------------------------------------------------------------------------------
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("command", choices=["prepare", "train", "evaluate", "benchmark", "all"])
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--data", default="")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--backbones", default=None)
+    ap.add_argument("--seeds", default=None)
+    ap.add_argument("--shard", type=int, default=0)
+    ap.add_argument("--num-shards", type=int, default=1)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--eval-name", default="eval", help="output subfolder, e.g. eval_agg_last for ablations")
+    a = ap.parse_args(argv)
+    cfg = load_config(a.config)
+    out = Path(a.out)
+    bbs = _csv(a.backbones) or cfg.get("backbones", ["resnet18"])
+    seeds = _csv(a.seeds, int) or cfg.get("seeds", [17])
+    if a.command in ("prepare", "all"):
+        prepare(cfg, a.data or cfg.get("data", ""), out, a.workers)
+    if a.command in ("train", "all"):
+        train(cfg, out, bbs, seeds, a.shard, a.num_shards, a.device)
+    if a.command == "benchmark":
+        benchmark(cfg, out, bbs, a.device)
+    if a.command in ("evaluate", "all"):
+        evaluate_all(cfg, out, bbs, seeds, a.eval_name)
+
+
+if __name__ == "__main__":
+    main()

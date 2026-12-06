@@ -1,0 +1,12 @@
+inherit: base.yaml
+dataset: dtld
+cache:
+  pad: 0.25
+dtld:
+  label_files: []          # empty = every *.json under --data (e.g. DTLD_train.json, DTLD_test.json)
+  cities: []               # e.g. [Berlin, Bochum, Dortmund] to fit the Kaggle disk budget
+  states: [red, yellow, green, red_yellow]
+  class_key: state         # or state_pictogram (harder, more classes)
+  min_box_height: 6
+  bayer: GB                # CHECK crop_preview.png: wrong colours => try RG, BG or GR
+  bit_shift: 4             # 12-bit data in 16-bit TIFF
