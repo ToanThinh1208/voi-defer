@@ -1,0 +1,11 @@
+inherit: base.yaml
+dataset: openlane_v2
+cache:
+  pad: 0.20                  # traffic lights & road signs: slight context without diluting small boxes
+openlane_v2:
+  splits: [train, val]       # pool both splits; 3-fold group-disjoint CV by segment_id
+  categories: [1, 2]         # 1 = traffic light, 2 = road sign/arrow
+  exclude_unknown: true
+  exclude_state_transition_tracks: true
+  min_box_side_px: 0.0       # keep distant small boxes (only drops zero-area degenerate boxes)
+  use_pose_speed: true       # causal ego speed (m/s) from consecutive pose.translation / timestamp

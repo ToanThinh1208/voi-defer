@@ -1,14 +1,18 @@
 """Fast protocol tests for direction A (no GPU, no torch needed except the last test)."""
+import json
 import sys
+import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from commit import evaluate, policies, splits  # noqa: E402
+from commit import cache, evaluate, policies, run, sequences, splits  # noqa: E402
 
 
 def _fake_steps(n_tracks=60, T=10, C=4, seed=0):
@@ -108,6 +112,81 @@ class TestSplits(unittest.TestCase):
         for j in jobs:
             for part in j["infer"].values():
                 self.assertFalse(set(j["train"]) & set(part))
+
+
+class TestOpenLaneV2(unittest.TestCase):
+    def _build_fixture(self, root: Path) -> Path:
+        W, H = 64, 48
+        # 6 segments (3 train, 3 val); each has 1 red track + 1 green track => 6 tracks/class
+        for seg_idx in range(6):
+            sp = "train" if seg_idx < 3 else "val"
+            seg = f"seg_{seg_idx:03d}"
+            img_dir = root / sp / seg / "image" / "CAM_FRONT"
+            info_dir = root / sp / seg / "info"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            info_dir.mkdir(parents=True, exist_ok=True)
+            for t in range(6):
+                ts = 1_000_000_000 + t * 500_000
+                stem = str(ts)
+                im = Image.new("RGB", (W, H), (20 * t, 40, 180))
+                im.save(img_dir / f"{stem}.jpg")
+                tes = [
+                    {"id": "tl_red", "category": 1, "attribute": 1,
+                     "points": [[4.0, 4.0], [20.0 + 2 * t, 20.0 + 2 * t]]},
+                    {"id": "tl_green", "category": 1, "attribute": 2,
+                     "points": [[36.0, 6.0], [W + 0.5, 24.0]]},  # out-of-bounds x2
+                    {"id": "tl_unk", "category": 1, "attribute": 0,
+                     "points": [[10.0, 26.0], [22.0, 38.0]]},
+                ]
+                if seg_idx == 0:
+                    # state-changing track must be dropped completely
+                    tes.append({"id": "tl_flip", "category": 1, "attribute": 1 if t < 3 else 2,
+                                "points": [[24.0, 24.0], [34.0, 34.0]]})
+                payload = {
+                    "segment_id": seg,
+                    "timestamp": ts,
+                    "pose": {"translation": [5.0 * t, 0.0, 0.0]},
+                    "annotation": {"traffic_element": tes},
+                }
+                (info_dir / f"{stem}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        zp = root.parent / "openlane-v2-b-front.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            for p in sorted(root.rglob("*")):
+                if p.is_file():
+                    zf.write(p, p.relative_to(root).as_posix())
+        return zp
+
+    def test_dir_and_zip_load_and_cache_identically(self):
+        cfg_path = Path(__file__).resolve().parents[1] / "configs" / "commit" / "openlane_v2.yaml"
+        cfg = run.load_config(str(cfg_path))
+        self.assertEqual(cfg["dataset"], "openlane_v2")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            data_dir = tmp_dir / "raw"
+            zp = self._build_fixture(data_dir)
+
+            df_dir = sequences.build_frames("openlane_v2", data_dir, cfg)
+            df_zip = sequences.build_frames("openlane_v2", zp, cfg)
+
+            self.assertEqual(len(df_dir), 72)  # 12 valid tracks * 6 frames
+            self.assertEqual(set(df_dir["class_name"]), {"red", "green"})
+            self.assertTrue((df_dir["x2"] <= 64.0).all())
+            self.assertTrue(df_dir.loc[df_dir["t"] == 0, "speed"].isna().all())
+            np.testing.assert_allclose(df_dir.loc[df_dir["t"] > 0, "speed"].to_numpy(), 10.0)
+
+            cmp_cols = [c for c in df_dir.columns if c != "path"]
+            pd.testing.assert_frame_equal(df_dir[cmp_cols], df_zip[cmp_cols])
+
+            out_dir = tmp_dir / "out_dir"
+            out_zip = tmp_dir / "out_zip"
+            c_dir = cache.build_cache(df_dir, cfg, out_dir, workers=1)
+            c_zip = cache.build_cache(df_zip, cfg, out_zip, workers=1)
+
+            self.assertTrue((out_dir / "crop_preview.png").is_file())
+            self.assertTrue((out_zip / "crop_preview.png").is_file())
+            np.testing.assert_array_equal(np.load(c_dir), np.load(c_zip))
 
 
 if __name__ == "__main__":

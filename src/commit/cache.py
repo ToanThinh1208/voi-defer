@@ -5,8 +5,11 @@ full-resolution LISA/DTLD frames each time would dominate the Kaggle budget.
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
+import io
 import json
+import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -14,8 +17,30 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
+_ZIP_CACHE: dict[str, zipfile.ZipFile] = {}
+
+
+def _close_zip_cache() -> None:
+    for zf in list(_ZIP_CACHE.values()):
+        try:
+            zf.close()
+        except Exception:
+            pass
+    _ZIP_CACHE.clear()
+
+
+atexit.register(_close_zip_cache)
+
 
 def _read_rgb(path: str, cfg: dict) -> Image.Image:
+    if "::" in path:
+        zip_path, member = path.split("::", 1)
+        zf = _ZIP_CACHE.get(zip_path)
+        if zf is None:
+            zf = zipfile.ZipFile(zip_path, "r")
+            _ZIP_CACHE[zip_path] = zf
+        with Image.open(io.BytesIO(zf.read(member))) as im:
+            return im.convert("RGB")
     p = path.lower()
     if p.endswith((".tif", ".tiff")):
         import cv2  # DTLD: 12-bit Bayer stored in 16-bit TIFF
@@ -76,21 +101,24 @@ def build_cache(frames_df: pd.DataFrame, cfg: dict, out_dir: Path, workers: int 
         return path
     arr = np.lib.format.open_memmap(path.with_suffix(".tmp.npy"), mode="w+", dtype=np.uint8,
                                     shape=(len(frames_df), size, size, 3))
-    boxes = frames_df[["x1", "y1", "x2", "y2"]].to_numpy(dtype=float)
-    jobs = []
-    for p, idx in frames_df.groupby("path").indices.items():
-        jobs.append((p, [(int(i), boxes[i]) for i in idx], size, pad, min_ctx, cfg))
-    if workers > 1:
-        with ProcessPoolExecutor(workers) as ex:
-            for res in ex.map(_work, jobs, chunksize=16):
-                for i, a in res:
+    try:
+        boxes = frames_df[["x1", "y1", "x2", "y2"]].to_numpy(dtype=float)
+        jobs = []
+        for p, idx in frames_df.groupby("path").indices.items():
+            jobs.append((p, [(int(i), boxes[i]) for i in idx], size, pad, min_ctx, cfg))
+        if workers > 1:
+            with ProcessPoolExecutor(workers) as ex:
+                for res in ex.map(_work, jobs, chunksize=16):
+                    for i, a in res:
+                        arr[i] = a
+        else:
+            for j in jobs:
+                for i, a in _work(j):
                     arr[i] = a
-    else:
-        for j in jobs:
-            for i, a in _work(j):
-                arr[i] = a
-    arr.flush()
-    del arr
+        arr.flush()
+    finally:
+        _close_zip_cache()
+        del arr
     path.with_suffix(".tmp.npy").rename(path)
     _preview(np.load(path, mmap_mode="r"), frames_df, out_dir / "crop_preview.png")
     return path

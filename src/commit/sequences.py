@@ -16,8 +16,10 @@ Output schema (one row per frame, ``frames_df``):
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -283,6 +285,202 @@ def load_dtld(root: Path, cfg: dict) -> pd.DataFrame:
 
 
 # --------------------------------------------------------------------------------------
+# OpenLane-V2 subset B (CAM_FRONT traffic_element): directory or bundled .zip
+# --------------------------------------------------------------------------------------
+OPENLANE_V2_ATTRS = {
+    0: "unknown",
+    1: "red",
+    2: "green",
+    3: "yellow",
+    4: "go_straight",
+    5: "turn_left",
+    6: "turn_right",
+    7: "no_left_turn",
+    8: "no_right_turn",
+    9: "u_turn",
+    10: "no_u_turn",
+    11: "slight_left",
+    12: "slight_right",
+}
+
+
+def _has_openlane_dir(p: Path) -> bool:
+    return p.is_dir() and any(
+        next((p / s).glob("*/info/*.json"), None) is not None
+        for s in ("train", "val") if (p / s).is_dir()
+    )
+
+
+def _has_openlane_zip(p: Path) -> bool:
+    if not (p.is_file() and p.suffix.lower() == ".zip"):
+        return False
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            for name in zf.namelist():
+                parts = name.replace("\\", "/").split("/")
+                if len(parts) == 4 and parts[0] in ("train", "val") and parts[2] == "info" and parts[3].endswith(".json"):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _resolve_openlane_source(root: Path) -> tuple[str, Path]:
+    root = Path(root)
+    if root.is_file() and root.suffix.lower() == ".zip":
+        return "zip", root
+    if root.is_dir():
+        if _has_openlane_dir(root):
+            return "dir", root
+        for sub in sorted(p for p in root.iterdir() if p.is_dir()):
+            if _has_openlane_dir(sub):
+                return "dir", sub
+        for zp in sorted(root.glob("*.zip")):
+            if _has_openlane_zip(zp):
+                return "zip", zp
+    raise FileNotFoundError(f"OpenLane-V2 train/val info JSONs not found under {root}")
+
+
+def load_openlane_v2(root: Path, cfg: dict) -> pd.DataFrame:
+    """Parse OpenLane-V2 subset B CAM_FRONT traffic_element annotations (dir or .zip)."""
+    mode, src = _resolve_openlane_source(root)
+    o_cfg = cfg.get("openlane_v2", {})
+    splits = {str(s) for s in o_cfg.get("splits", ["train", "val"])}
+    categories = {int(c) for c in o_cfg.get("categories", [1, 2])}
+    exclude_unknown = bool(o_cfg.get("exclude_unknown", True))
+    exclude_state_transition = bool(o_cfg.get("exclude_state_transition_tracks", True))
+    min_side = float(o_cfg.get("min_box_side_px", 0.0))
+    use_pose_speed = bool(o_cfg.get("use_pose_speed", True))
+
+    img_map: dict[tuple[str, str, str], str] = {}
+    json_map: dict[tuple[str, str, str], str] = {}
+    split_res: dict[str, tuple[float, float]] = {}
+    frames_by_seg: dict[tuple[str, str], list[tuple[int, str, dict]]] = {}
+
+    if mode == "zip":
+        src_resolved = str(src.resolve())
+        with zipfile.ZipFile(src, "r") as zf:
+            for name in zf.namelist():
+                if name.endswith("/"):
+                    continue
+                norm = name.replace("\\", "/")
+                parts = norm.split("/")
+                if (len(parts) == 5 and parts[0] in splits and parts[2] == "image"
+                        and parts[3].lower() == "cam_front"
+                        and Path(norm).suffix.lower() in {".jpg", ".jpeg"}):
+                    img_map[(parts[0], parts[1], Path(parts[4]).stem)] = norm
+                elif (len(parts) == 4 and parts[0] in splits and parts[2] == "info"
+                      and norm.endswith(".json")):
+                    json_map[(parts[0], parts[1], Path(parts[3]).stem)] = norm
+
+            paired = sorted(set(img_map) & set(json_map))
+            if not paired:
+                raise FileNotFoundError(f"OpenLane-V2: no paired CAM_FRONT image/json under {src}")
+
+            for sp in sorted({k[0] for k in paired}):
+                first_k = next(k for k in paired if k[0] == sp)
+                with Image.open(io.BytesIO(zf.read(img_map[first_k]))) as im:
+                    split_res[sp] = (float(im.width), float(im.height))
+
+            for k in paired:
+                sp, seg, _ = k
+                data = json.loads(zf.read(json_map[k]).decode("utf-8"))
+                ts = int(data.get("timestamp", 0))
+                frames_by_seg.setdefault((sp, seg), []).append((ts, f"{src_resolved}::{img_map[k]}", data))
+    else:
+        for sp in sorted(splits):
+            sp_dir = src / sp
+            if not sp_dir.is_dir():
+                continue
+            for p in sp_dir.glob("*/image/*/*"):
+                if (p.is_file() and p.parent.name.lower() == "cam_front"
+                        and p.suffix.lower() in {".jpg", ".jpeg"}):
+                    seg = p.parent.parent.parent.name
+                    img_map[(sp, seg, p.stem)] = str(p.resolve())
+            for p in sp_dir.glob("*/info/*.json"):
+                if p.is_file():
+                    seg = p.parent.parent.name
+                    json_map[(sp, seg, p.stem)] = str(p.resolve())
+
+        paired = sorted(set(img_map) & set(json_map))
+        if not paired:
+            raise FileNotFoundError(f"OpenLane-V2: no paired CAM_FRONT image/json under {src}")
+
+        for sp in sorted({k[0] for k in paired}):
+            first_k = next(k for k in paired if k[0] == sp)
+            with Image.open(img_map[first_k]) as im:
+                split_res[sp] = (float(im.width), float(im.height))
+
+        for k in paired:
+            sp, seg, _ = k
+            with open(json_map[k], "r", encoding="utf-8") as f:
+                data = json.load(f)
+            ts = int(data.get("timestamp", 0))
+            frames_by_seg.setdefault((sp, seg), []).append((ts, img_map[k], data))
+
+    rows = []
+    for (sp, seg), seg_frames in sorted(frames_by_seg.items()):
+        seg_frames.sort(key=lambda item: item[0])
+        W, H = split_res[sp]
+        prev_ts: int | None = None
+        prev_xy: np.ndarray | None = None
+        for ts, img_path, data in seg_frames:
+            speed = np.nan
+            tr = (data.get("pose") or {}).get("translation")
+            cur_xy = np.asarray(tr[:2], dtype=float) if (isinstance(tr, (list, tuple)) and len(tr) >= 2) else None
+            if use_pose_speed and prev_ts is not None and prev_xy is not None and cur_xy is not None:
+                dt = (ts - prev_ts) / 1e6
+                if dt > 0:
+                    speed = float(np.linalg.norm(cur_xy - prev_xy) / dt)
+            prev_ts = ts
+            prev_xy = cur_xy
+
+            for te in (data.get("annotation") or {}).get("traffic_element", []):
+                pts = te.get("points") or []
+                if len(pts) < 2:
+                    continue
+                x1, x2 = sorted((float(pts[0][0]), float(pts[1][0])))
+                y1, y2 = sorted((float(pts[0][1]), float(pts[1][1])))
+                x1, x2 = max(0.0, min(W, x1)), max(0.0, min(W, x2))
+                y1, y2 = max(0.0, min(H, y1)), max(0.0, min(H, y2))
+                w, h = x2 - x1, y2 - y1
+                if w <= 0.0 or h <= 0.0 or min(w, h) < min_side:
+                    continue
+                attr = int(te.get("attribute", 0))
+                cat = int(te.get("category", -1))
+                te_id = str(te.get("id", ""))
+                rows.append({
+                    "track_id": f"openlane_v2|{sp}|{seg}|{te_id}",
+                    "group_id": f"openlane_v2|{sp}|{seg}",
+                    "class_name": OPENLANE_V2_ATTRS.get(attr, f"attr_{attr}"),
+                    "attr": attr,
+                    "cat": cat,
+                    "frame_num": float(ts) / 1e6,
+                    "path": img_path,
+                    "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                    "img_w": W, "img_h": H,
+                    "log_area": float(np.log(w * h)),
+                    "speed": speed,
+                    "lighting": "unknown",
+                })
+
+    raw_df = pd.DataFrame(rows)
+    if raw_df.empty:
+        raise ValueError("OpenLane-V2: no traffic_element labels found")
+    if exclude_state_transition:
+        n_states = raw_df.groupby("track_id")["attr"].nunique()
+        const_ids = set(n_states[n_states == 1].index)
+        raw_df = raw_df[raw_df["track_id"].isin(const_ids)]
+    df = raw_df[raw_df["cat"].isin(categories)].copy()
+    if exclude_unknown:
+        df = df[df["attr"] != 0]
+    if df.empty:
+        raise ValueError("OpenLane-V2: no label survived the filters; check cfg['openlane_v2']")
+    df = df.drop(columns=["attr", "cat"])
+    return _finish(df.to_dict("records"), cfg, "openlane_v2")
+
+
+# --------------------------------------------------------------------------------------
 # Synthetic approaching objects for CPU smoke tests
 # --------------------------------------------------------------------------------------
 def make_synthetic(dest: Path, n_tracks_per_class: int = 12, n_classes: int = 4,
@@ -337,6 +535,7 @@ LOADERS = {
     "lisa_sign": lambda r, c: load_lisa(r, c, "lisa_sign"),
     "lisa_light": lambda r, c: load_lisa(r, c, "lisa_light"),
     "dtld": load_dtld,
+    "openlane_v2": load_openlane_v2,
     "synthetic": load_synthetic,
 }
 
