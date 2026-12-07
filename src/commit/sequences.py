@@ -355,79 +355,22 @@ def load_openlane_v2(root: Path, cfg: dict) -> pd.DataFrame:
     img_map: dict[tuple[str, str, str], str] = {}
     json_map: dict[tuple[str, str, str], str] = {}
     split_res: dict[str, tuple[float, float]] = {}
-    frames_by_seg: dict[tuple[str, str], list[tuple[int, str, dict]]] = {}
+    rows: list[dict] = []
 
-    if mode == "zip":
-        src_resolved = str(src.resolve())
-        with zipfile.ZipFile(src, "r") as zf:
-            for name in zf.namelist():
-                if name.endswith("/"):
-                    continue
-                norm = name.replace("\\", "/")
-                parts = norm.split("/")
-                if (len(parts) == 5 and parts[0] in splits and parts[2] == "image"
-                        and parts[3].lower() == "cam_front"
-                        and Path(norm).suffix.lower() in {".jpg", ".jpeg"}):
-                    img_map[(parts[0], parts[1], Path(parts[4]).stem)] = norm
-                elif (len(parts) == 4 and parts[0] in splits and parts[2] == "info"
-                      and norm.endswith(".json")):
-                    json_map[(parts[0], parts[1], Path(parts[3]).stem)] = norm
+    def _extract_frame(data: dict, img_path: str):
+        ts = int(data.get("timestamp", 0))
+        tr = (data.get("pose") or {}).get("translation")
+        cur_xy = np.asarray(tr[:2], dtype=float) if (isinstance(tr, (list, tuple)) and len(tr) >= 2) else None
+        tes = list((data.get("annotation") or {}).get("traffic_element") or [])
+        return ts, img_path, cur_xy, tes
 
-            paired = sorted(set(img_map) & set(json_map))
-            if not paired:
-                raise FileNotFoundError(f"OpenLane-V2: no paired CAM_FRONT image/json under {src}")
-
-            for sp in sorted({k[0] for k in paired}):
-                first_k = next(k for k in paired if k[0] == sp)
-                with Image.open(io.BytesIO(zf.read(img_map[first_k]))) as im:
-                    split_res[sp] = (float(im.width), float(im.height))
-
-            for k in paired:
-                sp, seg, _ = k
-                data = json.loads(zf.read(json_map[k]).decode("utf-8"))
-                ts = int(data.get("timestamp", 0))
-                frames_by_seg.setdefault((sp, seg), []).append((ts, f"{src_resolved}::{img_map[k]}", data))
-    else:
-        for sp in sorted(splits):
-            sp_dir = src / sp
-            if not sp_dir.is_dir():
-                continue
-            for p in sp_dir.glob("*/image/*/*"):
-                if (p.is_file() and p.parent.name.lower() == "cam_front"
-                        and p.suffix.lower() in {".jpg", ".jpeg"}):
-                    seg = p.parent.parent.parent.name
-                    img_map[(sp, seg, p.stem)] = str(p.resolve())
-            for p in sp_dir.glob("*/info/*.json"):
-                if p.is_file():
-                    seg = p.parent.parent.name
-                    json_map[(sp, seg, p.stem)] = str(p.resolve())
-
-        paired = sorted(set(img_map) & set(json_map))
-        if not paired:
-            raise FileNotFoundError(f"OpenLane-V2: no paired CAM_FRONT image/json under {src}")
-
-        for sp in sorted({k[0] for k in paired}):
-            first_k = next(k for k in paired if k[0] == sp)
-            with Image.open(img_map[first_k]) as im:
-                split_res[sp] = (float(im.width), float(im.height))
-
-        for k in paired:
-            sp, seg, _ = k
-            with open(json_map[k], "r", encoding="utf-8") as f:
-                data = json.load(f)
-            ts = int(data.get("timestamp", 0))
-            frames_by_seg.setdefault((sp, seg), []).append((ts, img_map[k], data))
-
-    rows = []
-    for (sp, seg), seg_frames in sorted(frames_by_seg.items()):
+    def _append_segment(sp: str, seg: str, seg_frames: list) -> None:
         seg_frames.sort(key=lambda item: item[0])
         W, H = split_res[sp]
         prev_ts: int | None = None
         prev_xy: np.ndarray | None = None
-        for ts, img_path, data in seg_frames:
+        for ts, img_path, cur_xy, tes in seg_frames:
             speed = np.nan
-            tr = (data.get("pose") or {}).get("translation")
-            cur_xy = np.asarray(tr[:2], dtype=float) if (isinstance(tr, (list, tuple)) and len(tr) >= 2) else None
             if use_pose_speed and prev_ts is not None and prev_xy is not None and cur_xy is not None:
                 dt = (ts - prev_ts) / 1e6
                 if dt > 0:
@@ -435,7 +378,7 @@ def load_openlane_v2(root: Path, cfg: dict) -> pd.DataFrame:
             prev_ts = ts
             prev_xy = cur_xy
 
-            for te in (data.get("annotation") or {}).get("traffic_element", []):
+            for te in tes:
                 pts = te.get("points") or []
                 if len(pts) < 2:
                     continue
@@ -463,6 +406,74 @@ def load_openlane_v2(root: Path, cfg: dict) -> pd.DataFrame:
                     "speed": speed,
                     "lighting": "unknown",
                 })
+
+    if mode == "zip":
+        src_resolved = str(src.resolve())
+        with zipfile.ZipFile(src, "r") as zf:
+            for name in zf.namelist():
+                if name.endswith("/"):
+                    continue
+                norm = name.replace("\\", "/")
+                parts = norm.split("/")
+                if (len(parts) == 5 and parts[0] in splits and parts[2] == "image"
+                        and parts[3].lower() == "cam_front"
+                        and Path(norm).suffix.lower() in {".jpg", ".jpeg"}):
+                    img_map[(parts[0], parts[1], Path(parts[4]).stem)] = norm
+                elif (len(parts) == 4 and parts[0] in splits and parts[2] == "info"
+                      and norm.endswith(".json")):
+                    json_map[(parts[0], parts[1], Path(parts[3]).stem)] = norm
+
+            paired = sorted(set(img_map) & set(json_map))
+            if not paired:
+                raise FileNotFoundError(f"OpenLane-V2: no paired CAM_FRONT image/json under {src}")
+
+            for sp in sorted({k[0] for k in paired}):
+                first_k = next(k for k in paired if k[0] == sp)
+                with Image.open(io.BytesIO(zf.read(img_map[first_k]))) as im:
+                    split_res[sp] = (float(im.width), float(im.height))
+
+            by_seg: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+            for k in paired:
+                by_seg.setdefault((k[0], k[1]), []).append(k)
+            for (sp, seg), keys in sorted(by_seg.items()):
+                seg_frames = [
+                    _extract_frame(json.loads(zf.read(json_map[k]).decode("utf-8")), f"{src_resolved}::{img_map[k]}")
+                    for k in keys
+                ]
+                _append_segment(sp, seg, seg_frames)
+    else:
+        for sp in sorted(splits):
+            sp_dir = src / sp
+            if not sp_dir.is_dir():
+                continue
+            for p in sp_dir.glob("*/image/*/*"):
+                if (p.is_file() and p.parent.name.lower() == "cam_front"
+                        and p.suffix.lower() in {".jpg", ".jpeg"}):
+                    seg = p.parent.parent.parent.name
+                    img_map[(sp, seg, p.stem)] = str(p.resolve())
+            for p in sp_dir.glob("*/info/*.json"):
+                if p.is_file():
+                    seg = p.parent.parent.name
+                    json_map[(sp, seg, p.stem)] = str(p.resolve())
+
+        paired = sorted(set(img_map) & set(json_map))
+        if not paired:
+            raise FileNotFoundError(f"OpenLane-V2: no paired CAM_FRONT image/json under {src}")
+
+        for sp in sorted({k[0] for k in paired}):
+            first_k = next(k for k in paired if k[0] == sp)
+            with Image.open(img_map[first_k]) as im:
+                split_res[sp] = (float(im.width), float(im.height))
+
+        by_seg = {}
+        for k in paired:
+            by_seg.setdefault((k[0], k[1]), []).append(k)
+        for (sp, seg), keys in sorted(by_seg.items()):
+            seg_frames = []
+            for k in keys:
+                with open(json_map[k], "r", encoding="utf-8") as f:
+                    seg_frames.append(_extract_frame(json.load(f), img_map[k]))
+            _append_segment(sp, seg, seg_frames)
 
     raw_df = pd.DataFrame(rows)
     if raw_df.empty:
