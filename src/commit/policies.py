@@ -59,9 +59,11 @@ def _top2(p: np.ndarray):
 
 def track_steps(track_id: str, logits: np.ndarray, label: int, log_area: np.ndarray,
                 speed: np.ndarray, elapsed: np.ndarray, agg: str, horizon: int,
-                group_id: str = "") -> pd.DataFrame:
+                group_id: str = "", agg_logits: np.ndarray | None = None) -> pd.DataFrame:
+    """``logits`` are per-frame logits. ``agg_logits`` (optional) are causal prefix logits
+    produced by a track model; when given they replace the hand-made aggregation."""
     T, C = logits.shape
-    za = aggregate(logits, agg)
+    za = aggregate(logits, agg) if agg_logits is None else agg_logits
     pa, pc = _softmax(za), _softmax(logits)
     pred = pa.argmax(1)
     cur = pc.argmax(1)
@@ -92,7 +94,8 @@ def track_steps(track_id: str, logits: np.ndarray, label: int, log_area: np.ndar
     })
 
 
-def build_steps(frames_df: pd.DataFrame, rows: np.ndarray, logits: np.ndarray, cfg: dict) -> pd.DataFrame:
+def build_steps(frames_df: pd.DataFrame, rows: np.ndarray, logits: np.ndarray, cfg: dict,
+                agg_logits: np.ndarray | None = None) -> pd.DataFrame:
     p_cfg = cfg.get("policy", {})
     agg = p_cfg.get("aggregate", "mean")
     horizon = int(p_cfg.get("horizon", 5))
@@ -103,7 +106,8 @@ def build_steps(frames_df: pd.DataFrame, rows: np.ndarray, logits: np.ndarray, c
         parts.append(track_steps(tid, logits[r], int(g["class_id"].iloc[0]),
                                  g["log_area"].to_numpy(), g["speed"].to_numpy(),
                                  g["elapsed"].to_numpy(), agg, horizon,
-                                 str(g["group_id"].iloc[0])))
+                                 str(g["group_id"].iloc[0]),
+                                 None if agg_logits is None else agg_logits[r]))
     return pd.concat(parts, ignore_index=True)
 
 

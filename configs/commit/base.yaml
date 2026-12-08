@@ -40,3 +40,20 @@ evaluate:
   baselines: [margin, confidence, stable, fixed, cn+geo]
   ablations: [[rac+geo, rac], [cn+geo, cn], [rac+geo, rac-logit+geo]]
   bootstrap: 2000
+  # primary endpoint: accuracy vs realized calls (see src/commit/realized.py)
+  realized_policies: [fixed, confidence, margin, stable, cn, rac+geo]
+  pacing_eta: 0.02
+  realized_bootstrap: 1000
+  nominal_budget_tables: true
+
+# Anytime track model (backbone names with suffix "+track", e.g. resnet18+track)
+# Stage 1 = the usual frame classifier (train:), stage 2 = fine-tune as a track model (model:)
+model:
+  max_len: 12              # frames sampled per track in a training batch (first frame always kept)
+  epochs: 12
+  patience: 4
+  w_frame: 1.0             # per-frame head cross-entropy
+  w_anytime: 1.0           # prefix head cross-entropy at every t
+  w_distill: 1.0           # KL(stopgrad p_last || p_t): self-distillation from the longest prefix
+  backbone_lr_mult: 0.1    # backbone fine-tuned gently, BatchNorm statistics frozen
+  head_lr_mult: 1.0
