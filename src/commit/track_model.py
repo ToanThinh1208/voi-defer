@@ -79,12 +79,17 @@ def _track_index(frames_df: pd.DataFrame, track_ids) -> list[np.ndarray]:
 
 
 def _sample(rows: np.ndarray, max_len: int, rng: np.random.Generator) -> np.ndarray:
-    """Ordered sub-sequence covering the track; always keeps the first observation."""
+    """A *prefix* of the track, as seen at inference: frames 0, k, 2k, ... (random stride k).
+
+    Inference prefixes are the first t+1 consecutive observations, so training must show
+    short early prefixes too; a random stride lets one sample also cover later views.
+    """
     T = len(rows)
-    if T <= max_len:
-        return rows
-    rest = np.sort(rng.choice(np.arange(1, T), max_len - 1, replace=False))
-    return rows[np.r_[0, rest]]
+    max_stride = max(1, int(np.ceil(T / max_len)))
+    k = int(rng.integers(1, max_stride + 1))
+    seq = rows[::k][:max_len]
+    n = int(rng.integers(max(1, len(seq) // 2), len(seq) + 1))   # random prefix length
+    return seq[:n]
 
 
 def _batch_tracks(model, aug, crops, seqs, device, labels):

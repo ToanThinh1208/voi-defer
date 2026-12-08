@@ -40,3 +40,12 @@
 | RC-AUC dương với CI > 0 trên ≥ 3/4 dataset (ở ≥ 2/3 backbone) | Method chính: **Anytime track model + learned stopping + pacing** |
 | Chỉ dương trên GTSRB hoặc OpenLane | Track model là một đóng góp phụ; câu chuyện chính giữ như phân tích hiện tại |
 | Không dương | Giữ paper theo hướng "Learn when to stop, report what you spend", số liệu đã có trong `result/analysis/` |
+
+---
+
+## Cập nhật 8/12 chiều: đổi lần train lại sang **thêm backbone** (branch `feat/more-backbones`)
+- **Train thêm 4 frame backbone:** ResNet-50, ConvNeXt-T, ViT-S/16 và DINOv2-S, mỗi backbone 3 seed (17, 29, 42). Đánh giá cùng 3 backbone cũ, tổng cộng **7 backbone**.
+- **Bỏ phân tích CI:** `realized_bootstrap: 0` và `nominal_budget_tables: false` (đặt `> 0` / `true` nếu cần lại).
+- **Đầu ra mới:** `fig_accuracy_vs_ms.png` (accuracy theo ms thực tế, 7 backbone trên một trục) và `realized_ms.csv`. Cell benchmark đo ms cho cả 7 backbone.
+- **Track model:** đã sửa cách lấy mẫu train thành *prefix* (frame 0, k, 2k, ... với stride ngẫu nhiên), khớp với lúc inference. Đây là phần tùy chọn: thêm `,resnet18+track` vào `BACKBONES` nếu còn GPU.
+- **Ước lượng thời gian GPU** (từ log cũ, 2× T4): GTSRB khoảng 2–2.5 giờ, OpenLane-V2 khoảng 2 giờ, LISA Light khoảng 30 phút, LISA Sign khoảng 10 phút.

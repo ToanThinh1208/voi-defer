@@ -217,8 +217,12 @@ def figure(store, path, policies=("fixed", "confidence", "stable", "cn"), xmax=1
     import matplotlib.pyplot as plt
 
     bbs = sorted({b for (b, _, _, _) in store})
-    fig, axes = plt.subplots(1, len(bbs), figsize=(4.0 * len(bbs), 3.3), squeeze=False)
-    for ax, bb in zip(axes[0], bbs):
+    ncol = min(4, len(bbs))
+    nrow = int(np.ceil(len(bbs) / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(4.0 * ncol, 3.3 * nrow), squeeze=False)
+    for ax in axes.flat[len(bbs):]:
+        ax.axis("off")
+    for ax, bb in zip(axes.flat, bbs):
         E = end_accuracy(store, bb)
         for pol in policies:
             if not _runs(store, bb, pol):
@@ -230,8 +234,56 @@ def figure(store, path, policies=("fixed", "confidence", "stable", "cn"), xmax=1
         ax.set_title(bb, fontsize=9)
         ax.set_xlabel("realized calls per track")
         ax.grid(alpha=0.3)
-    axes[0][0].set_ylabel("track accuracy (%)")
-    axes[0][-1].legend(fontsize=7, loc="lower right")
+    for row in axes:
+        row[0].set_ylabel("track accuracy (%)")
+    axes.flat[len(bbs) - 1].legend(fontsize=7, loc="lower right")
+    fig.tight_layout()
+    fig.savefig(path, dpi=180)
+    plt.close(fig)
+
+
+# --------------------------------------------------------------------------------------
+# cost in milliseconds (calls x measured batch-1 latency of the backbone)
+# --------------------------------------------------------------------------------------
+def _base(bb: str) -> str:
+    return bb.split("+")[0].split("/")[0]
+
+
+def cost_table(summ: pd.DataFrame, cost_ms: dict) -> pd.DataFrame:
+    out = summ[["backbone", "policy", "end_acc", "rc_auc", "calls_to_99"]].copy()
+    out["ms_per_call"] = [cost_ms.get(_base(b), np.nan) for b in out["backbone"]]
+    out["ms_to_99"] = out["calls_to_99"] * out["ms_per_call"]
+    return out
+
+
+def figure_ms(store, cost_ms: dict, path, policies=("fixed", "cn"), ms_max=None):
+    """Accuracy vs realized milliseconds per track, every backbone on one axis."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    bbs = sorted({b for (b, _, _, _) in store if "/mean" not in b})
+    fig, ax = plt.subplots(figsize=(6.2, 4.0))
+    cmap = plt.get_cmap("tab10")
+    xmax = 0.0
+    for i, bb in enumerate(bbs):
+        ms = cost_ms.get(_base(bb))
+        if ms is None or not np.isfinite(ms):
+            continue
+        for pol in policies:
+            if not _runs(store, bb, pol):
+                continue
+            c, a = _envelope(*curve(store, bb, pol))
+            ax.plot(c * ms, a, color=cmap(i % 10), ls="--" if pol == "fixed" else "-",
+                    lw=1.1 if pol == "fixed" else 2.0, label=f"{bb} ({pol})")
+            xmax = max(xmax, float(np.percentile(c * ms, 90)))
+    ax.set_xscale("log")
+    if ms_max:
+        ax.set_xlim(right=ms_max)
+    ax.set_xlabel("realized GPU time per track (ms, batch 1, log scale)")
+    ax.set_ylabel("track accuracy (%)")
+    ax.grid(alpha=0.3, which="both")
+    ax.legend(fontsize=6, ncol=2, loc="lower right")
     fig.tight_layout()
     fig.savefig(path, dpi=180)
     plt.close(fig)
