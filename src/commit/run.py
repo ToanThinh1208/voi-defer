@@ -20,7 +20,9 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from . import cache, evaluate, models, policies, sequences, splits
+from . import cache, evaluate, models, policies, realized, sequences, splits, track_model
+
+TRACK = "+track"
 
 
 # --------------------------------------------------------------------------------------
@@ -112,12 +114,22 @@ def train(cfg, out: Path, backbones, seeds, shard, num_shards, device):
             continue
         d.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
-        model = models.train_backbone(bb, crops, frames, j["train"], j["val"], n_cls, cfg,
-                                      seed=s + 1000 * f, device=device)
         arrays = {}
-        for part, ids in j["infer"].items():
-            rows, lg = models.infer_logits(model, bb, crops, frames, ids, cfg, device)
-            arrays[f"{part}_rows"], arrays[f"{part}_logits"] = rows, lg.astype(np.float32)
+        if bb.endswith(TRACK):                      # anytime track model (prefix + frame logits)
+            base = bb[: -len(TRACK)]
+            model = track_model.train_track_model(base, crops, frames, j["train"], j["val"], n_cls, cfg,
+                                                  seed=s + 1000 * f, device=device)
+            for part, ids in j["infer"].items():
+                rows, pre, fr = track_model.infer_track_logits(model, base, crops, frames, ids, cfg, device)
+                arrays[f"{part}_rows"] = rows
+                arrays[f"{part}_logits"] = fr.astype(np.float32)
+                arrays[f"{part}_agg_logits"] = pre.astype(np.float32)
+        else:
+            model = models.train_backbone(bb, crops, frames, j["train"], j["val"], n_cls, cfg,
+                                          seed=s + 1000 * f, device=device)
+            for part, ids in j["infer"].items():
+                rows, lg = models.infer_logits(model, bb, crops, frames, ids, cfg, device)
+                arrays[f"{part}_rows"], arrays[f"{part}_logits"] = rows, lg.astype(np.float32)
         np.savez_compressed(done.with_suffix(".tmp.npz"), **arrays)
         done.with_suffix(".tmp.npz").rename(done)
         models.save_json({"backbone": bb, "seed": s, "fold": f, "job": j["name"],
@@ -131,7 +143,8 @@ def train(cfg, out: Path, backbones, seeds, shard, num_shards, device):
 def benchmark(cfg, out: Path, backbones, device):
     frames = pd.read_parquet(out / "frames.parquet")
     n_cls = int(frames.class_id.max()) + 1
-    rows = [models.throughput(bb, n_cls, cfg, device) for bb in backbones]
+    rows = [models.throughput(b, n_cls, cfg, device)
+            for b in dict.fromkeys(bb.replace(TRACK, "") for bb in backbones)]
     pd.DataFrame(rows).to_csv(out / "backbone_cost.csv", index=False)
     print(pd.DataFrame(rows).to_string(index=False))
 
@@ -140,16 +153,31 @@ def benchmark(cfg, out: Path, backbones, device):
 # evaluate
 # --------------------------------------------------------------------------------------
 def _collect(out: Path, frames, part: str, bb: str, seed: int, fold: int):
-    d = out / "logits" / bb / f"seed{seed}" / f"fold{fold}"
-    rows, logits = [], []
-    for f in sorted(d.glob("*.npz")):
+    """(rows, per-frame logits, prefix logits or None). ``bb`` may carry the suffix
+    ``/mean``: a track model evaluated with mean aggregation of its per-frame head."""
+    use_agg = not bb.endswith("/mean")
+    d = out / "logits" / bb.replace("/mean", "") / f"seed{seed}" / f"fold{fold}"
+    rows, logits, agg = [], [], []
+    for f in sorted(d.glob("*.npz")) if d.is_dir() else []:
         z = np.load(f)
         if f"{part}_rows" in z:
             rows.append(z[f"{part}_rows"])
             logits.append(z[f"{part}_logits"])
+            if use_agg and f"{part}_agg_logits" in z:
+                agg.append(z[f"{part}_agg_logits"])
     if not rows:
         return None
-    return np.concatenate(rows), np.concatenate(logits)
+    return np.concatenate(rows), np.concatenate(logits), (np.concatenate(agg) if agg else None)
+
+
+def _variants(backbones):
+    """Track models are evaluated twice: prefix head (the method) and mean of frame head."""
+    out = []
+    for bb in backbones:
+        out.append(bb)
+        if bb.endswith(TRACK):
+            out.append(bb + "/mean")
+    return out
 
 
 def evaluate_all(cfg, out: Path, backbones, seeds, eval_name: str = "eval"):
@@ -162,6 +190,12 @@ def evaluate_all(cfg, out: Path, backbones, seeds, eval_name: str = "eval"):
     acc_ratio = float(e_cfg.get("match_end_ratio", 0.99))
     ev = out / eval_name
     ev.mkdir(exist_ok=True)
+    rc_pols = e_cfg.get("realized_policies", ["fixed", "confidence", "margin", "stable", "cn", "rac+geo"])
+    legacy = bool(e_cfg.get("nominal_budget_tables", True))
+    if not legacy:
+        pol = list(dict.fromkeys(rc_pols))
+    backbones = _variants(backbones)
+    store = {}
     per_track, summaries, headroom = [], [], []
     for bb in backbones:
         for s in seeds:
@@ -171,27 +205,38 @@ def evaluate_all(cfg, out: Path, backbones, seeds, eval_name: str = "eval"):
                 if tr is None or te is None:
                     print(f"[evaluate] missing logits {bb} seed={s} fold={f}; skipped")
                     continue
-                st_tr = policies.build_steps(frames, tr[0], tr[1], cfg)
-                st_te = policies.build_steps(frames, te[0], te[1], cfg)
-                pt, sm = evaluate.run_policies(st_tr, st_te, pol, all_budgets, acc_ratio, seed=s)
-                for df in (pt, sm):
-                    df["backbone"], df["seed"], df["fold"] = bb, s, f
-                per_track.append(pt)
-                summaries.append(sm)
+                st_tr = policies.build_steps(frames, tr[0], tr[1], cfg, agg_logits=tr[2])
+                st_te = policies.build_steps(frames, te[0], te[1], cfg, agg_logits=te[2])
+                scores = {name: evaluate.policy_scores(st_tr, st_te, name, s)
+                          for name in dict.fromkeys(pol + rc_pols)}
+                for name in rc_pols:
+                    store[(bb, s, f, name)] = realized.sweep(st_tr, st_te, name, s, scores[name])
+                if legacy:
+                    pt, sm = evaluate.run_policies(st_tr, st_te, pol, all_budgets, acc_ratio, seed=s,
+                                                   scores=scores)
+                    for df in (pt, sm):
+                        df["backbone"], df["seed"], df["fold"] = bb, s, f
+                    per_track.append(pt)
+                    summaries.append(sm)
                 # headroom: accuracy of the aggregated and single-frame prediction vs position
                 h = st_te.assign(pos=np.round(st_te["t"] / np.maximum(st_te["T"] - 1, 1), 1))
                 h = h.groupby("pos").agg(acc_agg=("correct", "mean"),
                                          acc_frame=("correct_cur", "mean")).reset_index()
                 h["backbone"], h["seed"], h["fold"] = bb, s, f
                 headroom.append(h)
-    if not per_track:
+    if not store:
         raise RuntimeError("no logits found; run `train` first")
+    _realized_outputs(cfg, store, budgets, ev, out)
+    pd.concat(headroom).groupby(["backbone", "pos"])[["acc_agg", "acc_frame"]].mean().reset_index() \
+        .to_csv(ev / "headroom_by_position.csv", index=False)
+    _headroom_figure(pd.concat(headroom), ev)
+    if not legacy:
+        print(f"[evaluate] wrote {ev}")
+        return
     per_track = pd.concat(per_track, ignore_index=True)
     per_track["operating_point"] = per_track["operating_point"].astype(str)
     per_track.to_parquet(ev / "per_track.parquet", index=False)
     pd.concat(summaries).to_csv(ev / "calibration_summary.csv", index=False)
-    pd.concat(headroom).groupby(["backbone", "pos"])[["acc_agg", "acc_frame"]].mean().reset_index() \
-        .to_csv(ev / "headroom_by_position.csv", index=False)
 
     table = evaluate.pooled_table(per_track)
     table.to_csv(ev / "budget_table.csv", index=False)
@@ -222,12 +267,81 @@ def evaluate_all(cfg, out: Path, backbones, seeds, eval_name: str = "eval"):
             if r:
                 contrasts.append({"backbone": bb, **r})
     pd.DataFrame(contrasts).to_csv(ev / "contrasts.csv", index=False)
-    _figures(table, grid_pts, ev, pd.concat(headroom))
+    _figures(table, grid_pts, ev)
     _report(cfg, table, auc, pd.DataFrame(contrasts), budgets, ev)
     print(f"[evaluate] wrote {ev}")
 
 
-def _figures(table, grid_pts, ev, headroom):
+def _headroom_figure(headroom, ev):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    h = headroom.groupby(["backbone", "pos"])[["acc_agg", "acc_frame"]].mean().reset_index()
+    fig, axes = plt.subplots(1, 2, figsize=(9, 3.4), sharey=True)
+    for bb, g in h.groupby("backbone"):
+        axes[0].plot(g["pos"], 100 * g["acc_frame"], marker="o", ms=3, label=bb)
+        axes[1].plot(g["pos"], 100 * g["acc_agg"], marker="o", ms=3, label=bb)
+    axes[0].set_title("single-frame accuracy")
+    axes[1].set_title("accumulated evidence (mean logits / prefix)")
+    for ax in axes:
+        ax.set_xlabel("position in track (0 = first view, 1 = last)")
+        ax.grid(alpha=0.3)
+    axes[0].set_ylabel("accuracy (%)")
+    axes[1].legend(fontsize=6)
+    fig.tight_layout()
+    fig.savefig(ev / "fig_headroom.png", dpi=180)
+    plt.close(fig)
+
+
+def _realized_outputs(cfg, store, budgets, ev, out=None):
+    """Primary endpoint: accuracy vs *realized* calls; budget violation, static vs paced."""
+    e_cfg = cfg.get("evaluate", {})
+    eta = float(e_cfg.get("pacing_eta", 0.02))
+    summ, pac = realized.summary(store, budgets, eta)
+    summ.to_csv(ev / "realized_summary.csv", index=False)
+    pac.to_csv(ev / "realized_pacing.csv", index=False)
+    n_boot = int(e_cfg.get("realized_bootstrap", 0))
+    bbs = sorted({b for (b, _, _, _) in store})
+    pairs = []
+    for bb in bbs:
+        pairs += [((bb, "cn"), (bb, "confidence")), ((bb, "cn"), (bb, "fixed")),
+                  ((bb, "rac+geo"), (bb, "cn"))]
+        if bb.endswith(TRACK):
+            base = bb[: -len(TRACK)]
+            for p in ("cn", "confidence", "fixed"):
+                pairs.append(((bb, p), (base, p)))          # track model vs frame model
+                pairs.append(((bb, p), (bb + "/mean", p)))  # prefix head vs mean of frame head
+    rows = []
+    if n_boot <= 0:
+        pairs = []                                   # confidence intervals switched off
+    for a, b in pairs:
+        if (a[0], a[1]) in {(k[0], k[3]) for k in store} and (b[0], b[1]) in {(k[0], k[3]) for k in store}:
+            r = realized.bootstrap(store, a, b, n_boot)
+            if r:
+                rows.append(r)
+    con = pd.DataFrame(rows)
+    con.to_csv(ev / "realized_contrasts.csv", index=False)
+    realized.figure(store, ev / "fig_realized_curves.png")
+    cost_file = (out / "backbone_cost.csv") if out is not None else None
+    if cost_file is not None and cost_file.is_file():
+        cost = pd.read_csv(cost_file).set_index("backbone")["ms_b1_median"].to_dict()
+        ms = realized.cost_table(summ, cost)
+        ms.to_csv(ev / "realized_ms.csv", index=False)
+        realized.figure_ms(store, cost, ev / "fig_accuracy_vs_ms.png")
+        summ = summ.merge(ms[["backbone", "policy", "ms_per_call", "ms_to_99"]], on=["backbone", "policy"], how="left")
+        summ.to_csv(ev / "realized_summary.csv", index=False)
+    lines = ["# Realized-cost results (primary endpoint)", "",
+             "RC-AUC = mean accuracy on the realized-calls grid 1..8; calls_to_99 = realized calls needed "
+             "to reach 99% of the last-view accuracy; violation = mean |realized - budget| / budget.", "",
+             summ.round(2).to_markdown(index=False), ""]
+    if not con.empty:
+        lines += ["## Paired group-bootstrap contrasts", "", con.round(3).to_markdown(index=False), ""]
+    (ev / "realized_summary.md").write_text("\n".join(lines))
+    print(summ.round(2).to_string(index=False))
+
+
+def _figures(table, grid_pts, ev):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -246,18 +360,6 @@ def _figures(table, grid_pts, ev, headroom):
     axes[0][-1].legend(fontsize=7, loc="lower right")
     fig.tight_layout()
     fig.savefig(ev / "fig_accuracy_latency.png", dpi=180)
-    plt.close(fig)
-
-    h = headroom.groupby(["backbone", "pos"])["acc_agg"].mean().reset_index()
-    fig, ax = plt.subplots(figsize=(4.5, 3.4))
-    for bb, g in h.groupby("backbone"):
-        ax.plot(g["pos"], 100 * g["acc_agg"], marker="o", label=bb)
-    ax.set_xlabel("position in track (0 = first view, 1 = last)")
-    ax.set_ylabel("accuracy of aggregated evidence (%)")
-    ax.grid(alpha=0.3)
-    ax.legend(fontsize=7)
-    fig.tight_layout()
-    fig.savefig(ev / "fig_headroom.png", dpi=180)
     plt.close(fig)
 
 

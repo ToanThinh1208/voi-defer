@@ -189,5 +189,40 @@ class TestOpenLaneV2(unittest.TestCase):
             np.testing.assert_array_equal(np.load(c_dir), np.load(c_zip))
 
 
+class TestTrackModelAndRealized(unittest.TestCase):
+    def test_prefix_pooling_is_causal(self):
+        import torch
+        from commit.track_model import TrackModel
+
+        cfg = {"backbone_overrides": {"resnet18": {"size": 32}}}
+        m = TrackModel("resnet18", 5, cfg, pretrained=False).eval()
+        torch.nn.init.normal_(m.score[2].weight)            # non-trivial attention
+        f = torch.randn(2, 7, m.frame_head.in_features)
+        mask = torch.ones(2, 7)
+        mask[1, 5:] = 0
+        _, a = m.forward_tracks(f, mask)
+        f2 = f.clone()
+        f2[:, 4:] += 5 * torch.randn_like(f2[:, 4:])
+        _, b = m.forward_tracks(f2, mask)
+        self.assertTrue(torch.allclose(a[:, :4], b[:, :4], atol=1e-5))
+        self.assertFalse(torch.allclose(a[0, 4:], b[0, 4:], atol=1e-3))
+
+    def test_realized_sweep_and_bootstrap(self):
+        from commit import realized
+
+        tr, te = _fake_steps(60, seed=3), _fake_steps(40, seed=4)
+        store = {}
+        for f in range(3):
+            for pol in ("fixed", "confidence", "cn"):
+                store[("bb", 17, f, pol)] = realized.sweep(tr, te, pol, 17)
+        summ, pac = realized.summary(store, [2.0, 4.0])
+        self.assertEqual(set(summ.policy), {"fixed", "confidence", "cn"})
+        self.assertTrue((summ.rc_auc > 0).all())
+        r = realized.bootstrap(store, ("bb", "cn"), ("bb", "cn"), n_boot=50)
+        self.assertAlmostEqual(r["d_rc_auc"], 0.0)
+        fx = pac[(pac.policy == "fixed") & (pac.budget == 2.0)].iloc[0]
+        self.assertLessEqual(fx.static_calls, 2.0 + 1e-9)
+
+
 if __name__ == "__main__":
     unittest.main()

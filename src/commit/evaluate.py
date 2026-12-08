@@ -32,16 +32,21 @@ def _pick_accuracy(train_curve: pd.DataFrame, target: float) -> int:
     return int(ok["calls"].idxmin())
 
 
+def policy_scores(train: pd.DataFrame, test: pd.DataFrame, name: str, seed: int):
+    """(out-of-fold scores on the policy tracks, scores on the test tracks)."""
+    sc = Scorer(name, seed).fit(train)
+    return sc.oof_scores(train), sc.score(test)
+
+
 def run_policies(train: pd.DataFrame, test: pd.DataFrame, policies: list[str], budgets: list[float],
-                 acc_ratio: float, seed: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+                 acc_ratio: float, seed: int, scores: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (per-track rows at calibrated thresholds, summary rows)."""
     max_t = int(max(train["T"].max(), test["T"].max()))
     test_tracks = test.loc[test["t"] == 0, "track_id"].to_numpy()
     end_acc_train = float(train.groupby("track_id")["correct_end"].first().mean())
     per_track, summary = [], []
     for name in policies:
-        sc = Scorer(name, seed).fit(train)
-        s_tr, s_te = sc.oof_scores(train), sc.score(test)
+        s_tr, s_te = scores[name] if scores and name in scores else policy_scores(train, test, name, seed)
         thr = default_thresholds(name, s_tr, max_t)
         tc = curve(train, stop_index(train, s_tr, thr), thr)
         picks = {f"B={b:g}": _pick(tc, b) for b in budgets}
