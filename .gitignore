@@ -6,3 +6,4 @@ results/
 results_commit/
 *.npy
 OpenLane-V2/
+pace/

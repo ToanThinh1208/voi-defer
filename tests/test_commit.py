@@ -223,6 +223,186 @@ class TestTrackModelAndRealized(unittest.TestCase):
         fx = pac[(pac.policy == "fixed") & (pac.budget == 2.0)].iloc[0]
         self.assertLessEqual(fx.static_calls, 2.0 + 1e-9)
 
+    def _disjoint_store(self, n_backbones=2, seeds=(17, 29), scorers=("cn",)):
+        from commit import realized
+
+        store = {}
+        for f in range(3):
+            # distinct group IDs per fold so group-fold disjointness holds
+            tr = _fake_steps(60, seed=10 + f)
+            te = _fake_steps(24 + 6 * f, seed=20 + f)
+            te["group_id"] = "f" + str(f) + "_" + te["group_id"].astype(str)
+            te["track_id"] = "f" + str(f) + "_" + te["track_id"].astype(str)
+            for bi in range(n_backbones):
+                bb = f"bb{bi}"
+                for s in seeds:
+                    for pol in scorers:
+                        store[(bb, s, f, pol)] = realized.sweep(tr, te, pol, s + bi)
+        return store
+
+    def test_replay_fold_eta_zero_matches_static(self):
+        from commit import realized
+
+        store = self._disjoint_store(n_backbones=1, seeds=(17,), scorers=("cn",))
+        entry = store[("bb0", 17, 0, "cn")]
+        order = np.random.default_rng(7).permutation(len(entry["calls"]))
+        res = realized.replay_fold(entry, B=3.0, eta=0.0, track_order=order)
+        np.testing.assert_array_equal(res["static_calls"], res["paced_calls"])
+        np.testing.assert_array_equal(res["static_correct"], res["paced_correct"])
+
+        ci_df, ord_df = realized.pace_effect_bootstrap(
+            store, "toy", budgets=[3.0], scorers=["cn"], backbones=["bb0"], seeds=[17],
+            eta=0.0, orders=3, n_boot=30, boot_seed=5,
+        )
+        for col in (
+            "violation_reduction_est", "violation_reduction_ci_low", "violation_reduction_ci_high",
+            "acc_delta_est", "acc_delta_ci_low", "acc_delta_ci_high",
+            "calls_delta_est", "calls_delta_ci_low", "calls_delta_ci_high",
+        ):
+            self.assertTrue(np.allclose(ci_df[col].to_numpy(), 0.0, atol=1e-12))
+            self.assertTrue(np.allclose(ord_df[col].to_numpy(), 0.0, atol=1e-12))
+
+    def test_replay_fold_matches_budget_helpers_and_parquet(self):
+        from commit import realized
+
+        store = self._disjoint_store(n_backbones=2, seeds=(17, 29), scorers=("cn",))
+        budgets = [2.0, 4.0]
+        df = realized.export_pace_replay(
+            store, "toy", budgets=budgets, scorers=["cn"], backbones=["bb0", "bb1"], seeds=[17, 29],
+            eta=0.02, orders=3,
+        )
+        expected_cols = [
+            "dataset", "backbone", "scorer", "budget", "model_seed", "fold", "order_id",
+            "position", "group_id", "track_id", "static_correct", "paced_correct",
+            "static_calls", "paced_calls",
+        ]
+        self.assertEqual(list(df.columns), expected_cols)
+
+        for bb in ("bb0", "bb1"):
+            for B in budgets:
+                sc, sa = realized.static_budget(store, bb, "cn", B)
+                pc, pa = realized.paced_budget(store, bb, "cn", B, eta=0.02, orders=3)
+                sub = df[(df["backbone"] == bb) & (df["budget"] == B)]
+                # Pool folds by track count per (model_seed, order_id), then average over seeds/orders
+                g = sub.groupby(["model_seed", "order_id"]).agg(
+                    sc=("static_calls", "mean"),
+                    sa=("static_correct", "mean"),
+                    pc=("paced_calls", "mean"),
+                    pa=("paced_correct", "mean"),
+                )
+                self.assertAlmostEqual(float(g["sc"].mean()), sc, places=12)
+                self.assertAlmostEqual(100.0 * float(g["sa"].mean()), sa, places=12)
+                self.assertAlmostEqual(float(g["pc"].mean()), pc, places=12)
+                self.assertAlmostEqual(100.0 * float(g["pa"].mean()), pa, places=12)
+
+    def test_vectorized_bootstrap_matches_scalar_replay(self):
+        from commit import realized
+
+        store = self._disjoint_store(n_backbones=2, seeds=(17, 29), scorers=("cn",))
+        bbs = ["bb0", "bb1"]
+        seeds = [17, 29]
+        budgets = [2.0, 4.0]
+        n_boot = 15
+        boot_seed = 123
+        eta = 0.02
+        orders = 3
+
+        ci_df, _ = realized.pace_effect_bootstrap(
+            store, "toy", budgets=budgets, scorers=["cn"], backbones=bbs, seeds=seeds,
+            eta=eta, orders=orders, n_boot=n_boot, boot_seed=boot_seed, batch_size=4,
+        )
+
+        # Pure scalar reference replay using the exact same RNG draws
+        _, fold_meta = realized.validate_group_fold_disjoint(store, bbs, seeds, ["cn"])
+        fold_groups = {
+            f: [np.flatnonzero(fold_meta[f][1] == g).astype(np.int64) for g in np.unique(fold_meta[f][1])]
+            for f in (0, 1, 2)
+        }
+        rng = np.random.default_rng(boot_seed)
+        # Replicate exact RNG draw sequence (batches of 4, folds 0, 1, 2)
+        draws_streams = [{} for _ in range(n_boot)]
+        for start in range(0, n_boot, 4):
+            bsz = min(4, n_boot - start)
+            for f in (0, 1, 2):
+                g_lists = fold_groups[f]
+                G_f = len(g_lists)
+                for d in range(bsz):
+                    g_draw = rng.integers(0, G_f, size=G_f)
+                    base_tracks = np.concatenate([g_lists[gi] for gi in g_draw])
+                    L_df = len(base_tracks)
+                    draws_streams[start + d][f] = [base_tracks[rng.permutation(L_df)] for _ in range(orders)]
+
+        ref_vr = np.zeros((n_boot, len(bbs), len(budgets)), dtype=np.float64)
+        ref_da = np.zeros((n_boot, len(bbs), len(budgets)), dtype=np.float64)
+        ref_dc = np.zeros((n_boot, len(bbs), len(budgets)), dtype=np.float64)
+        for d in range(n_boot):
+            N_tot = sum(len(draws_streams[d][f][0]) for f in (0, 1, 2))
+            for bi, bb in enumerate(bbs):
+                for ki, B in enumerate(budgets):
+                    sc_seeds, sa_seeds, pc_so, pa_so = [], [], [], []
+                    for s in seeds:
+                        sc_f = sa_f = 0
+                        for f in (0, 1, 2):
+                            res0 = realized.replay_fold(store[(bb, s, f, "cn")], B, eta, draws_streams[d][f][0])
+                            sc_f += int(res0["static_calls"].sum())
+                            sa_f += int(res0["static_correct"].sum())
+                        sc_seeds.append(sc_f / N_tot)
+                        sa_seeds.append(100.0 * sa_f / N_tot)
+                        for o in range(orders):
+                            pc_f = pa_f = 0
+                            for f in (0, 1, 2):
+                                reso = realized.replay_fold(store[(bb, s, f, "cn")], B, eta, draws_streams[d][f][o])
+                                pc_f += int(reso["paced_calls"].sum())
+                                pa_f += int(reso["paced_correct"].sum())
+                            pc_so.append(pc_f / N_tot)
+                            pa_so.append(100.0 * pa_f / N_tot)
+                    c_st, a_st = float(np.mean(sc_seeds)), float(np.mean(sa_seeds))
+                    c_pa, a_pa = float(np.mean(pc_so)), float(np.mean(pa_so))
+                    ref_vr[d, bi, ki] = 100.0 * abs(c_st - B) / B - 100.0 * abs(c_pa - B) / B
+                    ref_da[d, bi, ki] = a_pa - a_st
+                    ref_dc[d, bi, ki] = c_pa - c_st
+
+        ds_row = ci_df[ci_df["scope"] == "dataset_mean"].iloc[0]
+        ds_vr = ref_vr.mean(axis=(1, 2))
+        ds_da = ref_da.mean(axis=(1, 2))
+        ds_dc = ref_dc.mean(axis=(1, 2))
+        self.assertAlmostEqual(ds_row["violation_reduction_ci_low"], float(np.percentile(ds_vr, 2.5)), places=12)
+        self.assertAlmostEqual(ds_row["violation_reduction_ci_high"], float(np.percentile(ds_vr, 97.5)), places=12)
+        self.assertAlmostEqual(ds_row["acc_delta_ci_low"], float(np.percentile(ds_da, 2.5)), places=12)
+        self.assertAlmostEqual(ds_row["calls_delta_ci_high"], float(np.percentile(ds_dc, 97.5)), places=12)
+
+    def test_group_fold_disjoint_validation(self):
+        from commit import realized
+
+        store = self._disjoint_store(n_backbones=1, seeds=(17,), scorers=("cn",))
+        # Inject an overlapping group_id from fold 0 into fold 1
+        store[("bb0", 17, 1, "cn")]["grp"][0] = store[("bb0", 17, 0, "cn")]["grp"][0]
+        with self.assertRaises(ValueError):
+            realized.validate_group_fold_disjoint(store, ["bb0"], [17], ["cn"])
+
+    def test_violation_abs_after_mean_calls(self):
+        from commit import realized
+
+        # Two tracks in fold 0 with calls [1, 5] at B=3.0 => mean calls = 3.0 => 0% violation
+        store = {
+            ("bb0", 17, 0, "cn"): {
+                "tids": np.array(["t0", "t1"]),
+                "grp": np.array(["g0", "g1"]),
+                "corr": np.array([[1, 1], [0, 1]], dtype=np.int8),
+                "calls": np.array([[1, 1], [5, 5]], dtype=np.int16),
+                "calls_tr": np.array([3.0, 3.0]),
+                "endc": np.array([1, 1], dtype=np.int8),
+            }
+        }
+        ci_df, _ = realized.pace_effect_bootstrap(
+            store, "toy", budgets=[3.0], scorers=["cn"], backbones=["bb0"], seeds=[17],
+            eta=0.0, orders=1, n_boot=0,
+        )
+        row = ci_df[ci_df["scope"] == "config"].iloc[0]
+        self.assertAlmostEqual(row["static_calls"], 3.0, places=12)
+        self.assertAlmostEqual(row["static_violation_pct"], 0.0, places=12)
+        self.assertAlmostEqual(row["paced_violation_pct"], 0.0, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

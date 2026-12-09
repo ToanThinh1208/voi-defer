@@ -80,9 +80,11 @@ def prepare(cfg: dict, data: str, out: Path, workers: int) -> None:
     print(json.dumps(summary, indent=2, default=str))
 
 
-def _load_prepared(out: Path):
+def _load_prepared(out: Path, load_crops: bool = True):
     frames = pd.read_parquet(out / "frames.parquet")
     sp = pd.read_csv(out / "splits.csv")
+    if not load_crops:
+        return frames, sp, None
     crops_name = json.loads((out / "data_summary.json").read_text())["crops"]
     crops = np.load(out / crops_name, mmap_mode="r")
     return frames, sp, crops
@@ -181,7 +183,7 @@ def _variants(backbones):
 
 
 def evaluate_all(cfg, out: Path, backbones, seeds, eval_name: str = "eval"):
-    frames, sp, _ = _load_prepared(out)
+    frames, sp, _ = _load_prepared(out, load_crops=False)
     e_cfg = cfg.get("evaluate", {})
     budgets = [float(b) for b in e_cfg.get("budgets", [1.5, 2, 3, 4, 6, 8])]
     grid = list(np.round(np.arange(1.0, float(e_cfg.get("auc_max_calls", 12)) + 1e-9, 0.5), 2))
@@ -378,9 +380,164 @@ def _report(cfg, table, auc, contrasts, budgets, ev):
 
 
 # --------------------------------------------------------------------------------------
+# PACE replay export and bootstrap CI (from cached logits only)
+# --------------------------------------------------------------------------------------
+def discover_logits(out: Path) -> tuple[list[str], list[int]]:
+    """Discover available backbones and seeds inside ``<out>/logits``."""
+    logits_dir = out / "logits"
+    if not logits_dir.is_dir():
+        return [], []
+    bbs = sorted(p.name for p in logits_dir.iterdir() if p.is_dir())
+    seed_sets = []
+    for bb in bbs:
+        s_here = {
+            int(p.name[4:])
+            for p in (logits_dir / bb).iterdir()
+            if p.is_dir() and p.name.startswith("seed") and p.name[4:].isdigit()
+        }
+        if s_here:
+            seed_sets.append(s_here)
+    seeds = sorted(set.intersection(*seed_sets)) if seed_sets else []
+    return bbs, seeds
+
+
+def build_realized_store(cfg: dict, out: Path, backbones: list[str], seeds: list[int],
+                         scorers: list[str]) -> dict:
+    """Build realized-cost ``sweep()`` store from cached logits without touching ``crops_*.npy``."""
+    frames, _, _ = _load_prepared(out, load_crops=False)
+    n_folds = int(cfg["split"]["outer_folds"])
+    store = {}
+    for bb in _variants(backbones):
+        for s in seeds:
+            for f in range(n_folds):
+                tr = _collect(out, frames, "policy", bb, s, f)
+                te = _collect(out, frames, "test", bb, s, f)
+                if tr is None or te is None:
+                    print(f"[pace-ci] missing logits {bb} seed={s} fold={f}; skipped")
+                    continue
+                st_tr = policies.build_steps(frames, tr[0], tr[1], cfg, agg_logits=tr[2])
+                st_te = policies.build_steps(frames, te[0], te[1], cfg, agg_logits=te[2])
+                for name in scorers:
+                    sc = evaluate.policy_scores(st_tr, st_te, name, s)
+                    store[(bb, s, f, name)] = realized.sweep(st_tr, st_te, name, s, sc)
+    if not store:
+        raise RuntimeError(f"No logits found under {out / 'logits'} for {backbones} / {seeds}")
+    return store
+
+
+def compare_with_reference_pacing(ci_df: pd.DataFrame, ref_csv: Path) -> tuple[pd.DataFrame, dict[str, float]]:
+    """Compare ``config`` rows from ``ci_df`` against a reference ``realized_pacing.csv``."""
+    cfg_rows = ci_df[ci_df["scope"] == "config"].copy()
+    cfg_rows["budget_f"] = cfg_rows["budget"].astype(float)
+    ref = pd.read_csv(ref_csv)
+    ref = ref.rename(columns={"policy": "scorer"}).copy()
+    ref["budget_f"] = ref["budget"].astype(float)
+    merged = cfg_rows.merge(
+        ref,
+        on=["backbone", "scorer", "budget_f"],
+        suffixes=("_new", "_ref"),
+        how="inner",
+    )
+    max_diffs: dict[str, float] = {}
+    for col in ("static_calls", "static_acc", "paced_calls", "paced_acc"):
+        diff = (merged[f"{col}_new"] - merged[f"{col}_ref"]).abs()
+        merged[f"{col}_diff"] = diff
+        max_diffs[col] = float(diff.max()) if len(diff) else float("nan")
+    return merged, max_diffs
+
+
+def pace_ci(
+    cfg: dict,
+    out: Path,
+    backbones: list[str],
+    seeds: list[int],
+    scorers: list[str],
+    budgets: list[float],
+    eta: float = 0.02,
+    orders: int = 3,
+    n_boot: int = 2000,
+    boot_seed: int = 17,
+    eval_name: str = "eval_pace",
+    compare_ref: Path | None = None,
+    skip_parquet: bool = False,
+    store: dict | None = None,
+) -> dict:
+    """Run track-level replay export + paired group-bootstrap CIs for Static vs PACE."""
+    t0 = time.time()
+    dataset = str(cfg["dataset"])
+    if store is None:
+        store = build_realized_store(cfg, out, backbones, seeds, scorers)
+
+    ev = out / eval_name
+    ev.mkdir(parents=True, exist_ok=True)
+    eval_bbs = sorted({b for (b, _, _, p) in store if p in scorers})
+
+    replay_df = None
+    parquet_path = ev / "pace_replay_tracks.parquet"
+    if not skip_parquet:
+        replay_df = realized.export_pace_replay(
+            store,
+            dataset=dataset,
+            budgets=budgets,
+            scorers=scorers,
+            backbones=eval_bbs,
+            seeds=seeds,
+            eta=eta,
+            orders=orders,
+        )
+        replay_df.to_parquet(parquet_path, index=False)
+
+    ci_df, order_ci_df = realized.pace_effect_bootstrap(
+        store,
+        dataset=dataset,
+        budgets=budgets,
+        scorers=scorers,
+        backbones=eval_bbs,
+        seeds=seeds,
+        eta=eta,
+        orders=orders,
+        n_boot=n_boot,
+        boot_seed=boot_seed,
+    )
+    ci_path = ev / "pace_effect_ci.csv"
+    order_ci_path = ev / "pace_order_ci.csv"
+    ci_df.to_csv(ci_path, index=False)
+    order_ci_df.to_csv(order_ci_path, index=False)
+
+    repro_df = None
+    max_diffs: dict[str, float] = {}
+    repro_note = None
+    if compare_ref is not None and compare_ref.is_file():
+        repro_df, max_diffs = compare_with_reference_pacing(ci_df, compare_ref)
+        repro_note = (
+            f"Reference check vs `{compare_ref.name}` ({len(repro_df)} matched rows): "
+            + ", ".join(f"max |Δ{k}|={v:.3e}" for k, v in max_diffs.items())
+        )
+
+    md = realized.pace_summary_markdown(ci_df, order_ci_df, repro_note=repro_note)
+    md_path = ev / "pace_summary.md"
+    md_path.write_text(md, encoding="utf-8")
+
+    elapsed = time.time() - t0
+    print(f"[pace-ci] {dataset} scorers={scorers} n_boot={n_boot} finished in {elapsed:.1f}s -> {ev}")
+    if repro_note:
+        print(f"[pace-ci] {repro_note}")
+    return {
+        "store": store,
+        "replay_df": replay_df,
+        "ci_df": ci_df,
+        "order_ci_df": order_ci_df,
+        "repro_df": repro_df,
+        "max_diffs": max_diffs,
+        "eval_dir": ev,
+        "elapsed_s": elapsed,
+    }
+
+
+# --------------------------------------------------------------------------------------
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["prepare", "train", "evaluate", "benchmark", "all"])
+    ap.add_argument("command", choices=["prepare", "train", "evaluate", "benchmark", "pace-ci", "all"])
     ap.add_argument("--config", required=True)
     ap.add_argument("--data", default="")
     ap.add_argument("--out", required=True)
@@ -390,12 +547,21 @@ def main(argv=None):
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--eval-name", default="eval", help="output subfolder, e.g. eval_agg_last for ablations")
+    ap.add_argument("--eval-name", default=None, help="output subfolder (default: eval, or eval_pace for pace-ci)")
+    ap.add_argument("--scorers", default="cn", help="comma-separated scorers for pace-ci")
+    ap.add_argument("--budgets", default=None, help="comma-separated target budgets override")
+    ap.add_argument("--eta", type=float, default=None, help="pacing step size override (default from config)")
+    ap.add_argument("--orders", type=int, default=3, help="number of stream arrival orders for pace-ci")
+    ap.add_argument("--n-boot", type=int, default=2000, help="bootstrap draws for pace-ci")
+    ap.add_argument("--boot-seed", type=int, default=17, help="bootstrap RNG seed for pace-ci")
+    ap.add_argument("--compare-ref", default=None, help="optional reference realized_pacing.csv to compare against")
+    ap.add_argument("--skip-parquet", action="store_true", help="skip writing pace_replay_tracks.parquet")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
     out = Path(a.out)
     bbs = _csv(a.backbones) or cfg.get("backbones", ["resnet18"])
     seeds = _csv(a.seeds, int) or cfg.get("seeds", [17])
+    eval_name = a.eval_name or ("eval_pace" if a.command == "pace-ci" else "eval")
     if a.command in ("prepare", "all"):
         prepare(cfg, a.data or cfg.get("data", ""), out, a.workers)
     if a.command in ("train", "all"):
@@ -403,7 +569,28 @@ def main(argv=None):
     if a.command == "benchmark":
         benchmark(cfg, out, bbs, a.device)
     if a.command in ("evaluate", "all"):
-        evaluate_all(cfg, out, bbs, seeds, a.eval_name)
+        evaluate_all(cfg, out, bbs, seeds, eval_name)
+    if a.command == "pace-ci":
+        e_cfg = cfg.get("evaluate", {})
+        budgets = _csv(a.budgets, float) or [float(b) for b in e_cfg.get("budgets", [1.5, 2, 3, 4, 6, 8])]
+        scorers = _csv(a.scorers) or ["cn"]
+        eta = float(e_cfg.get("pacing_eta", 0.02)) if a.eta is None else float(a.eta)
+        ref = Path(a.compare_ref) if a.compare_ref else None
+        pace_ci(
+            cfg,
+            out,
+            bbs,
+            seeds,
+            scorers=scorers,
+            budgets=budgets,
+            eta=eta,
+            orders=a.orders,
+            n_boot=a.n_boot,
+            boot_seed=a.boot_seed,
+            eval_name=eval_name,
+            compare_ref=ref,
+            skip_parquet=a.skip_parquet,
+        )
 
 
 if __name__ == "__main__":
