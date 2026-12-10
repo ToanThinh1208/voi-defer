@@ -403,6 +403,157 @@ class TestTrackModelAndRealized(unittest.TestCase):
         self.assertAlmostEqual(row["static_violation_pct"], 0.0, places=12)
         self.assertAlmostEqual(row["paced_violation_pct"], 0.0, places=12)
 
+    def test_evaluate_online_controllers_includes_window20_pi_and_iso_gap(self):
+        from commit import realized
+
+        store = self._disjoint_store(n_backbones=1, seeds=(17,), scorers=("confidence",))
+        abl = realized.evaluate_online_controllers(
+            store, "toy", budgets=[2.0, 4.0], scorers=["confidence"], backbones=["bb0"], seeds=[17], orders=3,
+        )
+        ds_sub = abl[abl["scope"] == "dataset_mean"]
+        self.assertEqual(len(ds_sub), 9)
+        self.assertEqual(set(ds_sub["controller"]), {"static", "pace", "sign", "window20", "pi", "dual_unclipped"})
+        self.assertTrue(np.isfinite(abl["iso_gap_pp"]).all())
+
+        cfg_pace = abl[(abl["scope"] == "config") & (abl["controller"] == "pace") & (np.isclose(abl["eta"], 0.02))]
+        for r in cfg_pace.itertuples():
+            pc, pa = realized.paced_budget(store, r.backbone, r.scorer, r.budget, eta=0.02, orders=3)
+            self.assertAlmostEqual(float(r.calls), pc, places=12)
+            self.assertAlmostEqual(float(r.acc), pa, places=12)
+
+    def test_measure_boundary_clipping_detects_tight_budget_clipping(self):
+        from commit import realized
+
+        store = self._disjoint_store(n_backbones=1, seeds=(17,), scorers=("confidence",))
+        clip_zero = realized.measure_boundary_clipping(
+            store, "toy", budgets=[2.0, 4.0], scorers=["confidence"], backbones=["bb0"], seeds=[17], eta=0.0,
+        )
+        self.assertTrue(np.allclose(clip_zero["clip_low_pct"].to_numpy(), 0.0))
+        self.assertTrue(np.allclose(clip_zero["clip_high_pct"].to_numpy(), 0.0))
+
+        clip_df = realized.measure_boundary_clipping(
+            store, "toy", budgets=[1.5, 4.0], scorers=["confidence"], backbones=["bb0"], seeds=[17], eta=0.05,
+        )
+        self.assertEqual(set(clip_df["scope"]), {"config", "budget_mean", "dataset_mean"})
+        for col in ("clip_low_pct", "clip_high_pct", "at_zero_pct"):
+            self.assertTrue(((clip_df[col] >= 0.0) & (clip_df[col] <= 100.0)).all())
+
+    def test_select_eta_on_validation_is_leak_free_and_valid(self):
+        from commit import realized
+
+        store_a = self._disjoint_store(n_backbones=1, seeds=(17,), scorers=("confidence",))
+        store_b = {}
+        for k, v in store_a.items():
+            v2 = {kk: (vv.copy() if isinstance(vv, np.ndarray) else vv) for kk, vv in v.items()}
+            v2["calls"] = np.clip(v2["calls"] + 2, 1, 10)
+            store_b[k] = v2
+
+        etas = (0.005, 0.02, 0.05)
+        res_a = realized.select_eta_on_validation(
+            store_a, "toy", budgets=[2.0, 4.0], scorers=["confidence"], backbones=["bb0"], seeds=[17],
+            candidate_etas=etas, controller="pace",
+        )
+        res_b = realized.select_eta_on_validation(
+            store_b, "toy", budgets=[2.0, 4.0], scorers=["confidence"], backbones=["bb0"], seeds=[17],
+            candidate_etas=etas, controller="pace",
+        )
+        cfg_a = res_a[res_a["scope"] == "config"].reset_index(drop=True)
+        cfg_b = res_b[res_b["scope"] == "config"].reset_index(drop=True)
+        self.assertEqual(set(res_a["selection_mode"]), {"per_budget", "global"})
+        self.assertTrue(set(cfg_a["selected_eta"]).issubset(set(etas)))
+        np.testing.assert_allclose(cfg_a["selected_eta"].to_numpy(), cfg_b["selected_eta"].to_numpy())
+        np.testing.assert_allclose(cfg_a["val_violation_pct"].to_numpy(), cfg_b["val_violation_pct"].to_numpy())
+
+    def test_static_mix_dev_cost_and_endpoints(self):
+        from commit import realized
+
+        calls_tr = np.array([1.0, 2.0, 4.0, 6.0])
+        j_lo, j_hi, p = realized.static_mix_params(calls_tr, B=2.5)
+        self.assertEqual((j_lo, j_hi), (1, 2))
+        self.assertAlmostEqual(p, 0.25, places=12)
+        dev_cost = (1.0 - p) * calls_tr[j_lo] + p * calls_tr[j_hi]
+        self.assertAlmostEqual(dev_cost, 2.5, places=12)
+
+        # Infeasible B (< min calls_tr) => p = 0 at min calls_tr
+        j_lo2, j_hi2, p2 = realized.static_mix_params(calls_tr, B=0.5)
+        self.assertEqual((j_lo2, j_hi2), (0, 0))
+        self.assertEqual(p2, 0.0)
+
+        # No j_hi (> max calls_tr) => p = 0 at max feasible
+        j_lo3, j_hi3, p3 = realized.static_mix_params(calls_tr, B=8.0)
+        self.assertEqual((j_lo3, j_hi3), (3, 3))
+        self.assertEqual(p3, 0.0)
+        self.assertLessEqual((1.0 - p3) * calls_tr[j_lo3] + p3 * calls_tr[j_hi3], 8.0 + 1e-9)
+
+        store = self._disjoint_store(n_backbones=1, seeds=(17,), scorers=("fixed",))
+        for B in (1.5, 2.0, 3.0, 4.0):
+            for f in range(3):
+                e = store[("bb0", 17, f, "fixed")]
+                j_l, j_h, p_val = realized.static_mix_params(e["calls_tr"], B)
+                dev_exp = (1.0 - p_val) * e["calls_tr"][j_l] + p_val * e["calls_tr"][j_h]
+                if e["calls_tr"].min() <= B + 1e-9:
+                    self.assertLessEqual(dev_exp, B + 1e-9)
+
+    def test_controller_bootstrap_identity_matches_scalar(self):
+        from commit import realized
+
+        store = self._disjoint_store(n_backbones=1, seeds=(17,), scorers=("confidence",))
+        ctrls = [
+            ("static", 0.0),
+            ("static_mix", 0.0),
+            ("pace", 0.02),
+            ("sign", 0.02),
+            ("window20", 0.02),
+            ("pi", 0.02),
+            ("dual_unclipped", 0.02),
+        ]
+        scalar_df = realized.evaluate_online_controllers(
+            store, "toy", budgets=[2.0, 4.0], scorers=["confidence"],
+            backbones=["bb0"], seeds=[17], controllers=ctrls, orders=3,
+        )
+        boot_df = realized.controller_bootstrap(
+            store, "toy", budgets=[2.0, 4.0], scorers=["confidence"],
+            backbones=["bb0"], seeds=[17], controllers=ctrls,
+            n_boot=3, boot_seed=17, orders=3, identity_draw=True,
+        )
+        sc_ds = scalar_df[scalar_df["scope"] == "dataset_mean"].set_index(["controller", "eta"])
+        bt_ds = boot_df[boot_df["scope"] == "dataset_mean"].set_index(["controller", "eta"])
+        for mode, eta in ctrls:
+            sr = sc_ds.loc[(mode, eta)]
+            br = bt_ds.loc[(mode, eta)]
+            self.assertAlmostEqual(float(br["calls"]), float(sr["calls"]), places=9)
+            self.assertAlmostEqual(float(br["acc"]), float(sr["acc"]), places=9)
+            self.assertAlmostEqual(float(br["violation_pct"]), float(sr["violation_pct"]), places=9)
+            self.assertAlmostEqual(float(br["iso_gap_pp"]), float(sr["iso_gap_pp"]), places=9)
+            self.assertAlmostEqual(float(br["violation_ci_low"]), float(sr["violation_pct"]), places=9)
+            self.assertAlmostEqual(float(br["violation_ci_high"]), float(sr["violation_pct"]), places=9)
+
+    def test_overspend_decomposition_identity_and_orders(self):
+        from commit import realized
+
+        store = self._disjoint_store(n_backbones=1, seeds=(17,), scorers=("confidence",))
+        for ctrl in ("pace", "dual_unclipped"):
+            dec = realized.measure_overspend_decomposition(
+                store, "toy", budgets=[1.5, 2.0, 4.0], scorers=["confidence"],
+                backbones=["bb0"], seeds=[17], eta=0.05, orders=3, controller=ctrl,
+            )
+            self.assertTrue((dec["max_identity_err"] < 1e-9).all())
+            if ctrl == "dual_unclipped":
+                self.assertTrue(np.allclose(dec["clipped_mass_total"].to_numpy(), 0.0, atol=1e-12))
+
+        entry = store[("bb0", 17, 0, "confidence")]
+        tids, grp = entry["tids"], entry["grp"]
+        n = len(tids)
+        c_ids = np.arange(n) % 3
+        for mode in ("shuffle", "clustered", "chrono", "class_clustered"):
+            ord_idx = realized.make_order(tids, grp, f=0, o=1, mode=mode, class_ids=c_ids)
+            self.assertEqual(len(ord_idx), n)
+            self.assertEqual(set(ord_idx.tolist()), set(range(n)))
+        # chrono must be deterministic across o
+        o0 = realized.make_order(tids, grp, f=0, o=0, mode="chrono")
+        o1 = realized.make_order(tids, grp, f=0, o=1, mode="chrono")
+        np.testing.assert_array_equal(o0, o1)
+
 
 if __name__ == "__main__":
     unittest.main()

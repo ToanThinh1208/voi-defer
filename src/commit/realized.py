@@ -32,12 +32,16 @@ def sweep(train: pd.DataFrame, test: pd.DataFrame, name: str, seed: int, scores=
     idx = stop_index(test, s_te, thr)
     idx_tr = stop_index(train, s_tr, thr)
     first = test["t"].to_numpy() == 0
+    first_tr = train["t"].to_numpy() == 0
+    calls_tr_mat = (train["t"].to_numpy()[idx_tr] + 1).astype(np.int16)
     return {
         "tids": test.loc[first, "track_id"].to_numpy(),
         "grp": test.loc[first, "group_id"].astype(str).to_numpy(),
         "corr": test["correct"].to_numpy()[idx].astype(np.int8),
         "calls": (test["t"].to_numpy()[idx] + 1).astype(np.int16),
-        "calls_tr": (train["t"].to_numpy()[idx_tr] + 1).mean(0),
+        "calls_tr": calls_tr_mat.mean(0),
+        "calls_tr_mat": calls_tr_mat,
+        "grp_tr": train.loc[first_tr, "group_id"].astype(str).to_numpy(),
         "endc": test.loc[first, "correct_end"].to_numpy().astype(np.int8),
     }
 
@@ -93,6 +97,76 @@ def initial_threshold_index(calls_tr: np.ndarray, B: float) -> int:
     """Return the calibrated threshold column index for nominal budget ``B``."""
     ok = np.flatnonzero(calls_tr <= B + 1e-9)
     return int(ok[np.argmax(calls_tr[ok])]) if len(ok) else int(np.argmin(calls_tr))
+
+
+def static_mix_params(calls_tr: np.ndarray, B: float) -> tuple[int, int, float]:
+    """Return ``(j_lo, j_hi, p)`` for feedback-free mixture of neighboring thresholds."""
+    j_lo = initial_threshold_index(calls_tr, B)
+    if float(calls_tr[j_lo]) > B + 1e-9:
+        return j_lo, j_lo, 0.0
+    above = np.flatnonzero(calls_tr > B + 1e-9)
+    if len(above) == 0:
+        return j_lo, j_lo, 0.0
+    j_hi = int(above[np.argmin(calls_tr[above])])
+    c_lo = float(calls_tr[j_lo])
+    c_hi = float(calls_tr[j_hi])
+    if c_hi <= c_lo + 1e-12:
+        return j_lo, j_lo, 0.0
+    p = float(np.clip((B - c_lo) / (c_hi - c_lo), 0.0, 1.0))
+    return j_lo, j_hi, p
+
+
+def static_mix_matrices(entry: dict, B: float) -> tuple[np.ndarray, np.ndarray, float, int, int]:
+    """Return expected per-track ``(calls, corr, p, j_lo, j_hi)`` for Static-Mix at budget ``B``."""
+    j_lo, j_hi, p = static_mix_params(entry["calls_tr"], B)
+    calls = entry["calls"]
+    corr = entry["corr"]
+    mix_calls = (1.0 - p) * calls[:, j_lo].astype(np.float64) + p * calls[:, j_hi].astype(np.float64)
+    mix_corr = (1.0 - p) * corr[:, j_lo].astype(np.float64) + p * corr[:, j_hi].astype(np.float64)
+    return mix_calls, mix_corr, p, j_lo, j_hi
+
+
+def make_order(
+    tids: np.ndarray,
+    grp: np.ndarray,
+    f: int,
+    o: int,
+    mode: str = "shuffle",
+    class_ids: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build deterministic fold replay track index ordering for ``mode``."""
+    n = len(tids)
+    rng = np.random.default_rng(1000 * int(o) + int(f))
+    if mode == "shuffle":
+        return rng.permutation(n).astype(np.int64)
+    if mode == "clustered":
+        ug = np.unique(grp)
+        g_perm = ug[rng.permutation(len(ug))]
+        parts = []
+        for g in g_perm:
+            idx = np.flatnonzero(grp == g)
+            sub_ord = np.argsort(tids[idx], kind="stable")
+            parts.append(idx[sub_ord])
+        return np.concatenate(parts).astype(np.int64) if parts else np.empty(0, dtype=np.int64)
+    if mode == "chrono":
+        ug = np.unique(grp)
+        parts = []
+        for g in ug:
+            idx = np.flatnonzero(grp == g)
+            sub_ord = np.argsort(tids[idx], kind="stable")
+            parts.append(idx[sub_ord])
+        return np.concatenate(parts).astype(np.int64) if parts else np.empty(0, dtype=np.int64)
+    if mode == "class_clustered":
+        if class_ids is None:
+            raise ValueError("class_ids is required for order mode 'class_clustered'")
+        uc = np.unique(class_ids)
+        c_perm = uc[rng.permutation(len(uc))]
+        parts = []
+        for c_val in c_perm:
+            idx = np.flatnonzero(class_ids == c_val)
+            parts.append(idx[rng.permutation(len(idx))])
+        return np.concatenate(parts).astype(np.int64) if parts else np.empty(0, dtype=np.int64)
+    raise ValueError(f"Unsupported order mode: {mode}")
 
 
 def replay_fold(entry: dict, B: float, eta: float, track_order: np.ndarray) -> dict:
@@ -451,6 +525,8 @@ def _replay_fold_batch(
     valid_mask: np.ndarray,
     eta: float,
     controller: str = "pace",
+    window_size: int = 20,
+    compute_static: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized fold replay over a batch of bootstrap draws.
 
@@ -470,7 +546,9 @@ def _replay_fold_batch(
         pa_c: (batch, n_orders, n_bb, n_seeds, n_budgets)
         pa_a: (batch, n_orders, n_bb, n_seeds, n_budgets)
     """
-    if controller not in ("pace", "dual_unclipped"):
+    if controller == "dual":
+        controller = "dual_unclipped"
+    if controller not in ("pace", "sign", "window20", "pi", "dual_unclipped"):
         raise ValueError(f"Unsupported bootstrap controller: {controller}")
     batch, n_orders, L_max = orders_idx.shape
     n_bb, n_seeds, _, J = calls_arr.shape
@@ -479,11 +557,12 @@ def _replay_fold_batch(
 
     st_c = np.zeros((batch, n_bb, n_seeds, n_budgets), dtype=np.float64)
     st_a = np.zeros((batch, n_bb, n_seeds, n_budgets), dtype=np.float64)
-    for b_i in range(batch):
-        n_valid = int(valid_mask[b_i].sum())
-        ti0 = orders_idx[b_i, 0, :n_valid]
-        st_c[b_i] = static_calls_mat[..., ti0].sum(axis=-1)
-        st_a[b_i] = static_corr_mat[..., ti0].sum(axis=-1)
+    if compute_static:
+        for b_i in range(batch):
+            n_valid = int(valid_mask[b_i].sum())
+            ti0 = orders_idx[b_i, 0, :n_valid]
+            st_c[b_i] = static_calls_mat[..., ti0].sum(axis=-1)
+            st_a[b_i] = static_corr_mat[..., ti0].sum(axis=-1)
 
     pa_c = np.zeros((batch, n_orders, n_bb, n_seeds, n_budgets), dtype=np.float64)
     pa_a = np.zeros((batch, n_orders, n_bb, n_seeds, n_budgets), dtype=np.float64)
@@ -494,7 +573,9 @@ def _replay_fold_batch(
         ).copy()
     else:
         q = np.zeros((batch, n_orders, n_bb, n_seeds, n_budgets), dtype=np.float64)
-    u = q.copy() if controller == "dual_unclipped" else None
+    u = q.copy() if controller in ("dual_unclipped", "pi") else None
+    buf = np.zeros((batch, n_orders, n_bb, n_seeds, n_budgets, window_size), dtype=np.float64) if controller == "window20" else None
+    buf_sum = np.zeros((batch, n_orders, n_bb, n_seeds, n_budgets), dtype=np.float64) if controller == "window20" else None
 
     bb_idx = np.arange(n_bb, dtype=np.int64)[None, None, :, None, None]
     s_idx = np.arange(n_seeds, dtype=np.int64)[None, None, None, :, None]
@@ -514,9 +595,26 @@ def _replay_fold_batch(
         if controller == "pace":
             q_next = np.clip(q - eta * (c - budgets_5d) / budgets_5d, 0.0, 1.0)
             q = np.where(v5, q_next, q)
-        else:
+        elif controller == "sign":
+            step = np.where(c > budgets_5d, 1.0, np.where(c < budgets_5d, -1.0, 0.0))
+            q_next = np.clip(q - eta * step, 0.0, 1.0)
+            q = np.where(v5, q_next, q)
+        elif controller == "window20":
+            slot = pos % window_size
+            if pos >= window_size:
+                buf_sum = np.where(v5, buf_sum - buf[..., slot], buf_sum)
+            buf[..., slot] = np.where(v5, c, buf[..., slot])
+            buf_sum = np.where(v5, buf_sum + c, buf_sum)
+            c_bar = buf_sum / float(min(pos + 1, window_size))
+            q_next = np.clip(q - eta * (c_bar - budgets_5d) / budgets_5d, 0.0, 1.0)
+            q = np.where(v5, q_next, q)
+        elif controller == "pi":
+            err = (c - budgets_5d) / budgets_5d
+            u = np.where(v5, u - eta * err, u)
+            q = np.where(v5, np.clip(u - eta * err, 0.0, 1.0), q)
+        else:  # dual_unclipped
             u = np.where(v5, u - eta * (c - budgets_5d) / budgets_5d, u)
-            q = np.clip(u, 0.0, 1.0)
+            q = np.where(v5, np.clip(u, 0.0, 1.0), q)
 
     return st_c, st_a, pa_c, pa_a
 
@@ -971,11 +1069,14 @@ def evaluate_online_controllers(
     seeds=None,
     controllers=None,
     orders: int = 3,
+    window_size: int = 20,
+    order_mode: str = "shuffle",
+    class_map: dict | None = None,
 ) -> pd.DataFrame:
-    """Evaluate alternative online threshold controllers under the same shuffled replay protocol.
+    """Evaluate alternative online threshold controllers under the specified replay order protocol.
 
     Supported ``controllers`` entries are ``(mode, eta)`` tuples where ``mode`` is one of
-    ``'static'``, ``'pace'``, ``'sign'``, or ``'dual_unclipped'``.
+    ``'static'``, ``'static_mix'``, ``'pace'``, ``'sign'``, ``'window20'``, ``'pi'``, or ``'dual_unclipped'``.
     """
     if controllers is None:
         controllers = [
@@ -985,23 +1086,35 @@ def evaluate_online_controllers(
             ("pace", 0.02),
             ("pace", 0.05),
             ("sign", 0.02),
+            ("window20", 0.02),
+            ("pi", 0.02),
             ("dual_unclipped", 0.02),
         ]
     bbs, sds, pols = _default_axes(store, backbones, seeds, scorers)
     folds, fold_meta = validate_group_fold_disjoint(store, bbs, sds, pols)
     budgets_f = [float(b) for b in budgets]
-    perm_cache = {
-        (o, f): np.random.default_rng(1000 * o + f).permutation(len(fold_meta[f][0]))
-        for o in range(orders)
-        for f in folds
+    n_orders_eff = 1 if order_mode == "chrono" else orders
+    perm_cache = {}
+    for o in range(n_orders_eff):
+        for f in folds:
+            tids_f, grp_f = fold_meta[f]
+            c_ids = None if class_map is None else np.asarray([class_map[t] for t in tids_f])
+            perm_cache[(o, f)] = make_order(tids_f, grp_f, f, o, mode=order_mode, class_ids=c_ids)
+    env_cache = {
+        (bb, pol): _envelope(*curve(store, bb, pol))
+        for pol in pols
+        for bb in bbs
     }
 
     cfg_rows = []
     for mode, eta in controllers:
-        if mode not in ("static", "pace", "sign", "dual_unclipped"):
+        if mode == "dual":
+            mode = "dual_unclipped"
+        if mode not in ("static", "static_mix", "pace", "sign", "window20", "pi", "dual_unclipped"):
             raise ValueError(f"Unsupported controller mode: {mode}")
         for pol in pols:
             for bb in bbs:
+                c_env, a_env = env_cache[(bb, pol)]
                 for B in budgets_f:
                     rc, ra = [], []
                     for s in sds:
@@ -1015,8 +1128,19 @@ def evaluate_online_controllers(
                                 n += len(p["calls"])
                             rc.append(cc / n)
                             ra.append(100.0 * aa / n)
+                        elif mode == "static_mix":
+                            cc = aa = 0.0
+                            n = 0
+                            for f in folds:
+                                p = store[(bb, s, f, pol)]
+                                mc_arr, ma_arr, _, _, _ = static_mix_matrices(p, B)
+                                cc += float(mc_arr.sum())
+                                aa += float(ma_arr.sum())
+                                n += len(mc_arr)
+                            rc.append(cc / n)
+                            ra.append(100.0 * aa / n)
                         elif mode == "pace":
-                            for o in range(orders):
+                            for o in range(n_orders_eff):
                                 cc = aa = n = 0
                                 for f in folds:
                                     p = store[(bb, s, f, pol)]
@@ -1028,34 +1152,24 @@ def evaluate_online_controllers(
                                 rc.append(cc / n)
                                 ra.append(100.0 * aa / n)
                         else:
-                            for o in range(orders):
+                            for o in range(n_orders_eff):
                                 cc = aa = n = 0
                                 for f in folds:
                                     p = store[(bb, s, f, pol)]
-                                    calls = p["calls"]
-                                    corr = p["corr"]
-                                    scale = calls.shape[1] - 1
                                     j0 = initial_threshold_index(p["calls_tr"], B)
-                                    q = (j0 / scale) if scale > 0 else 0.0
-                                    u = q
-                                    for i in perm_cache[(o, f)]:
-                                        j = int(round(q * scale))
-                                        c = int(calls[i, j])
-                                        cc += c
-                                        aa += int(corr[i, j])
-                                        n += 1
-                                        if mode == "sign":
-                                            step = 1.0 if c > B else (-1.0 if c < B else 0.0)
-                                            q = q - float(eta) * step
-                                            q = 0.0 if q < 0.0 else (1.0 if q > 1.0 else q)
-                                        else:  # dual_unclipped
-                                            u = u - float(eta) * (c - B) / B
-                                            q = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+                                    fc, fa, fn = _replay_array_calls_and_correct(
+                                        p["calls"], p["corr"], j0, B, float(eta),
+                                        perm_cache[(o, f)], mode, window_size=window_size,
+                                    )
+                                    cc += fc
+                                    aa += fa
+                                    n += fn
                                 rc.append(cc / n)
                                 ra.append(100.0 * aa / n)
                     mc = float(np.mean(rc))
                     ma = float(np.mean(ra))
                     dev = 100.0 * abs(mc - B) / B
+                    iso_gap = ma - float(np.interp(mc, c_env, a_env))
                     cfg_rows.append({
                         "dataset": dataset,
                         "scope": "config",
@@ -1067,15 +1181,861 @@ def evaluate_online_controllers(
                         "calls": mc,
                         "acc": ma,
                         "violation_pct": dev,
+                        "iso_gap_pp": iso_gap,
                     })
 
     cfg_df = pd.DataFrame(cfg_rows)
     ds_df = (
         cfg_df.groupby(["dataset", "controller", "eta", "scorer"], as_index=False, sort=False)
-        [["calls", "acc", "violation_pct"]]
+        [["calls", "acc", "violation_pct", "iso_gap_pp"]]
         .mean()
     )
     ds_df.insert(1, "scope", "dataset_mean")
     ds_df["backbone"] = "ALL"
     ds_df["budget"] = np.nan
     return pd.concat([cfg_df, ds_df[cfg_df.columns]], ignore_index=True)
+
+
+def measure_boundary_clipping(
+    store,
+    dataset: str,
+    budgets,
+    scorers,
+    backbones=None,
+    seeds=None,
+    eta: float = 0.02,
+    orders: int = 3,
+) -> pd.DataFrame:
+    """Measure lower/upper boundary clipping rates and ``q = 0`` occupancy for PACE-Proj."""
+    bbs, sds, pols = _default_axes(store, backbones, seeds, scorers)
+    folds, fold_meta = validate_group_fold_disjoint(store, bbs, sds, pols)
+    budgets_f = [float(b) for b in budgets]
+    perm_cache = {
+        (o, f): np.random.default_rng(1000 * o + f).permutation(len(fold_meta[f][0]))
+        for o in range(orders)
+        for f in folds
+    }
+
+    cfg_rows = []
+    for pol in pols:
+        for bb in bbs:
+            for B in budgets_f:
+                sc_list, pc_list = [], []
+                clow_list, chigh_list, at0_list = [], [], []
+                q0_list, qmean_list = [], []
+                for s in sds:
+                    s_c = 0
+                    s_n = 0
+                    for f in folds:
+                        p = store[(bb, s, f, pol)]
+                        j0 = initial_threshold_index(p["calls_tr"], B)
+                        s_c += int(p["calls"][:, j0].astype(np.int64).sum())
+                        s_n += len(p["calls"])
+                    sc_list.append(s_c / s_n)
+
+                    for o in range(orders):
+                        p_c = p_n = 0
+                        n_low = n_high = n_at0 = 0
+                        q_sum = q0_wsum = 0.0
+                        for f in folds:
+                            p = store[(bb, s, f, pol)]
+                            calls = p["calls"]
+                            scale = calls.shape[1] - 1
+                            j0 = initial_threshold_index(p["calls_tr"], B)
+                            q0 = (j0 / scale) if scale > 0 else 0.0
+                            q = q0
+                            order = perm_cache[(o, f)]
+                            q0_wsum += q0 * len(order)
+                            for i in order:
+                                j = int(round(q * scale))
+                                if q <= 1e-12:
+                                    n_at0 += 1
+                                q_sum += q
+                                c = int(calls[i, j])
+                                p_c += c
+                                p_n += 1
+                                q_raw = q - float(eta) * (c - B) / B
+                                if q_raw < 0.0:
+                                    n_low += 1
+                                    q = 0.0
+                                elif q_raw > 1.0:
+                                    n_high += 1
+                                    q = 1.0
+                                else:
+                                    q = q_raw
+                        pc_list.append(p_c / p_n)
+                        clow_list.append(100.0 * n_low / p_n)
+                        chigh_list.append(100.0 * n_high / p_n)
+                        at0_list.append(100.0 * n_at0 / p_n)
+                        q0_list.append(q0_wsum / p_n)
+                        qmean_list.append(q_sum / p_n)
+
+                ms = float(np.mean(sc_list))
+                mp = float(np.mean(pc_list))
+                cfg_rows.append({
+                    "dataset": dataset,
+                    "scope": "config",
+                    "scorer": pol,
+                    "backbone": bb,
+                    "budget": B,
+                    "eta": float(eta),
+                    "static_calls": ms,
+                    "paced_calls": mp,
+                    "static_violation_pct": 100.0 * abs(ms - B) / B,
+                    "paced_violation_pct": 100.0 * abs(mp - B) / B,
+                    "clip_low_pct": float(np.mean(clow_list)),
+                    "clip_high_pct": float(np.mean(chigh_list)),
+                    "at_zero_pct": float(np.mean(at0_list)),
+                    "mean_q0": float(np.mean(q0_list)),
+                    "mean_q": float(np.mean(qmean_list)),
+                })
+
+    cfg_df = pd.DataFrame(cfg_rows)
+    agg_cols = [
+        "static_calls", "paced_calls", "static_violation_pct", "paced_violation_pct",
+        "clip_low_pct", "clip_high_pct", "at_zero_pct", "mean_q0", "mean_q",
+    ]
+    b_df = cfg_df.groupby(["dataset", "scorer", "budget", "eta"], as_index=False, sort=False)[agg_cols].mean()
+    b_df.insert(1, "scope", "budget_mean")
+    b_df["backbone"] = "ALL"
+
+    ds_df = cfg_df.groupby(["dataset", "scorer", "eta"], as_index=False, sort=False)[agg_cols].mean()
+    ds_df.insert(1, "scope", "dataset_mean")
+    ds_df["backbone"] = "ALL"
+    ds_df["budget"] = np.nan
+    return pd.concat([cfg_df, b_df[cfg_df.columns], ds_df[cfg_df.columns]], ignore_index=True)
+
+
+def _replay_array_calls_and_correct(
+    calls: np.ndarray,
+    corr: np.ndarray | None,
+    j0: int,
+    B: float,
+    eta: float,
+    order: np.ndarray,
+    controller: str,
+    window_size: int = 20,
+) -> tuple[int, int, int]:
+    """Replay one order over ``calls[N, Q]`` (and optional ``corr[N, Q]``) and return ``(sum_calls, sum_corr, n_tracks)``."""
+    if controller == "dual":
+        controller = "dual_unclipped"
+    if controller not in ("pace", "sign", "window20", "pi", "dual_unclipped"):
+        raise ValueError(f"Unsupported replay controller: {controller}")
+    scale = calls.shape[1] - 1
+    q = (j0 / scale) if scale > 0 else 0.0
+    u = q
+    buf = np.zeros(window_size, dtype=np.float64) if controller == "window20" else None
+    buf_sum = 0.0
+    cnt = 0
+    cc = 0
+    aa = 0
+    eta_f = float(eta)
+    for i in order:
+        j = int(round(q * scale))
+        c = int(calls[i, j])
+        cc += c
+        if corr is not None:
+            aa += int(corr[i, j])
+        if controller == "pace":
+            q = q - eta_f * (c - B) / B
+            q = 0.0 if q < 0.0 else (1.0 if q > 1.0 else q)
+        elif controller == "sign":
+            step = 1.0 if c > B else (-1.0 if c < B else 0.0)
+            q = q - eta_f * step
+            q = 0.0 if q < 0.0 else (1.0 if q > 1.0 else q)
+        elif controller == "window20":
+            slot = cnt % window_size
+            if cnt >= window_size:
+                buf_sum -= buf[slot]
+            buf[slot] = c
+            buf_sum += c
+            cnt += 1
+            c_bar = buf_sum / (window_size if cnt >= window_size else cnt)
+            q = q - eta_f * (c_bar - B) / B
+            q = 0.0 if q < 0.0 else (1.0 if q > 1.0 else q)
+        elif controller == "pi":
+            err = (c - B) / B
+            u = u - eta_f * err
+            q = u - eta_f * err
+            q = 0.0 if q < 0.0 else (1.0 if q > 1.0 else q)
+        else:  # dual_unclipped
+            u = u - eta_f * (c - B) / B
+            q = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+    return cc, aa, len(order)
+
+
+def _replay_array_calls(
+    calls: np.ndarray,
+    j0: int,
+    B: float,
+    eta: float,
+    order: np.ndarray,
+    controller: str,
+    window_size: int = 20,
+) -> tuple[int, int]:
+    """Replay one order over a ``calls[N, Q]`` matrix and return ``(sum_calls, n_tracks)``."""
+    cc, _, n = _replay_array_calls_and_correct(calls, None, j0, B, eta, order, controller, window_size=window_size)
+    return cc, n
+
+
+def select_eta_on_validation(
+    store,
+    dataset: str,
+    budgets,
+    scorers,
+    backbones=None,
+    seeds=None,
+    candidate_etas=(0.005, 0.01, 0.02, 0.05),
+    controller: str = "pace",
+    orders: int = 3,
+    val_seed_offset: int = 2000,
+    window_size: int = 20,
+) -> pd.DataFrame:
+    """Select ``eta`` strictly on inner group-disjoint splits of each fold's policy split, then evaluate on test."""
+    if controller == "dual":
+        controller = "dual_unclipped"
+    if controller not in ("pace", "sign", "window20", "pi", "dual_unclipped"):
+        raise ValueError(f"Unsupported controller for eta selection: {controller}")
+    bbs, sds, pols = _default_axes(store, backbones, seeds, scorers)
+    folds, fold_meta = validate_group_fold_disjoint(store, bbs, sds, pols)
+    budgets_f = [float(b) for b in budgets]
+    etas_f = [float(e) for e in candidate_etas]
+    test_perms = {
+        (o, f): np.random.default_rng(1000 * o + f).permutation(len(fold_meta[f][0]))
+        for o in range(orders)
+        for f in folds
+    }
+    env_cache = {
+        (bb, pol): _envelope(*curve(store, bb, pol))
+        for pol in pols
+        for bb in bbs
+    }
+
+    rows = []
+    for pol in pols:
+        val_err: dict[tuple[str, float, float], float] = {}
+        val_splits_cache: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
+        for f in folds:
+            ref_entry = store[(bbs[0], sds[0], f, pol)]
+            if "calls_tr_mat" not in ref_entry or "grp_tr" not in ref_entry:
+                raise KeyError(
+                    "Store entry lacks 'calls_tr_mat'/'grp_tr'; rebuild realized store using current sweep()."
+                )
+            grp_tr = ref_entry["grp_tr"]
+            ug_tr = np.unique(grp_tr)
+            if len(ug_tr) >= 2:
+                val_g0 = set(ug_tr[0::2])
+                m0 = np.isin(grp_tr, list(val_g0))
+                masks = [(~m0, m0), (m0, ~m0)]
+            else:
+                idx_all = np.arange(len(grp_tr))
+                m0 = (idx_all % 2) == 0
+                masks = [(~m0, m0), (m0, ~m0)]
+            val_splits_cache[f] = masks
+
+        val_perms = {
+            (o, f, h): np.random.default_rng(val_seed_offset + 1000 * o + 10 * f + h).permutation(
+                int(val_splits_cache[f][h][1].sum())
+            )
+            for o in range(orders)
+            for f in folds
+            for h in (0, 1)
+        }
+
+        for bb in bbs:
+            for B in budgets_f:
+                for eta in etas_f:
+                    v_calls = []
+                    for s in sds:
+                        for o in range(orders):
+                            vc = vn = 0
+                            for f in folds:
+                                p = store[(bb, s, f, pol)]
+                                c_tr = p["calls_tr_mat"]
+                                for h, (cal_m, val_m) in enumerate(val_splits_cache[f]):
+                                    j0_in = initial_threshold_index(c_tr[cal_m].mean(0), B)
+                                    c_val = c_tr[val_m]
+                                    cc, n = _replay_array_calls(
+                                        c_val, j0_in, B, eta, val_perms[(o, f, h)], controller, window_size=window_size
+                                    )
+                                    vc += cc
+                                    vn += n
+                            v_calls.append(vc / vn)
+                    val_err[(bb, B, eta)] = 100.0 * abs(float(np.mean(v_calls)) - B) / B
+
+        test_res: dict[tuple[str, float, float], tuple[float, float, float, float]] = {}
+        static_res: dict[tuple[str, float], tuple[float, float]] = {}
+        for bb in bbs:
+            c_env, a_env = env_cache[(bb, pol)]
+            for B in budgets_f:
+                sc_list, sa_list = [], []
+                for s in sds:
+                    cc = aa = n = 0
+                    for f in folds:
+                        p = store[(bb, s, f, pol)]
+                        j0 = initial_threshold_index(p["calls_tr"], B)
+                        cc += int(p["calls"][:, j0].astype(np.int64).sum())
+                        aa += int(p["corr"][:, j0].astype(np.int64).sum())
+                        n += len(p["calls"])
+                    sc_list.append(cc / n)
+                    sa_list.append(100.0 * aa / n)
+                ms = float(np.mean(sc_list))
+                static_res[(bb, B)] = (100.0 * abs(ms - B) / B, float(np.mean(sa_list)))
+
+                for eta in etas_f:
+                    rc, ra = [], []
+                    for s in sds:
+                        for o in range(orders):
+                            cc = aa = n = 0
+                            for f in folds:
+                                p = store[(bb, s, f, pol)]
+                                j0 = initial_threshold_index(p["calls_tr"], B)
+                                fc, fa, fn = _replay_array_calls_and_correct(
+                                    p["calls"], p["corr"], j0, B, eta,
+                                    test_perms[(o, f)], controller, window_size=window_size,
+                                )
+                                cc += fc
+                                aa += fa
+                                n += fn
+                            rc.append(cc / n)
+                            ra.append(100.0 * aa / n)
+                    mc = float(np.mean(rc))
+                    ma = float(np.mean(ra))
+                    dev = 100.0 * abs(mc - B) / B
+                    iso = ma - float(np.interp(mc, c_env, a_env))
+                    test_res[(bb, B, eta)] = (mc, ma, dev, iso)
+
+        global_eta = min(
+            etas_f,
+            key=lambda e: float(np.mean([val_err[(bb, B, e)] for bb in bbs for B in budgets_f])),
+        )
+        ref_eta = 0.02 if 0.02 in etas_f else etas_f[0]
+        for sel_mode in ("per_budget", "global"):
+            for bb in bbs:
+                for B in budgets_f:
+                    eta_star = (
+                        min(etas_f, key=lambda e: val_err[(bb, B, e)])
+                        if sel_mode == "per_budget"
+                        else global_eta
+                    )
+                    tc, ta, td, tiso = test_res[(bb, B, eta_star)]
+                    _, fa, fd, _ = test_res[(bb, B, ref_eta)]
+                    sd, sa = static_res[(bb, B)]
+                    rows.append({
+                        "dataset": dataset,
+                        "scope": "config",
+                        "selection_mode": sel_mode,
+                        "controller": controller,
+                        "scorer": pol,
+                        "backbone": bb,
+                        "budget": B,
+                        "selected_eta": eta_star,
+                        "val_violation_pct": val_err[(bb, B, eta_star)],
+                        "test_calls": tc,
+                        "test_acc": ta,
+                        "test_violation_pct": td,
+                        "test_iso_gap_pp": tiso,
+                        "fixed02_violation_pct": fd,
+                        "fixed02_acc": fa,
+                        "static_violation_pct": sd,
+                        "static_acc": sa,
+                    })
+
+    cfg_df = pd.DataFrame(rows)
+    agg_cols = [
+        "selected_eta", "val_violation_pct", "test_calls", "test_acc",
+        "test_violation_pct", "test_iso_gap_pp", "fixed02_violation_pct",
+        "fixed02_acc", "static_violation_pct", "static_acc",
+    ]
+    ds_df = cfg_df.groupby(
+        ["dataset", "selection_mode", "controller", "scorer"], as_index=False, sort=False
+    )[agg_cols].mean()
+    ds_df.insert(1, "scope", "dataset_mean")
+    ds_df["backbone"] = "ALL"
+    ds_df["budget"] = np.nan
+    return pd.concat([cfg_df, ds_df[cfg_df.columns]], ignore_index=True)
+
+
+def controller_bootstrap(
+    store,
+    dataset: str,
+    budgets,
+    scorers,
+    backbones=None,
+    seeds=None,
+    controllers=None,
+    n_boot: int = 2000,
+    boot_seed: int = 17,
+    orders: int = 3,
+    batch_size: int = 100,
+    window_size: int = 20,
+    identity_draw: bool = False,
+) -> pd.DataFrame:
+    """Paired group-bootstrap across multiple online/static controllers using identical draws."""
+    if controllers is None:
+        controllers = [
+            ("static", 0.0),
+            ("static_mix", 0.0),
+            ("pace", 0.02),
+            ("sign", 0.02),
+            ("window20", 0.02),
+            ("pi", 0.02),
+            ("dual_unclipped", 0.02),
+        ]
+    norm_ctrls: list[tuple[str, float]] = []
+    for m, e in controllers:
+        mm = "dual_unclipped" if m == "dual" else m
+        if mm not in ("static", "static_mix", "pace", "sign", "window20", "pi", "dual_unclipped"):
+            raise ValueError(f"Unsupported controller in controller_bootstrap: {m}")
+        norm_ctrls.append((mm, float(e)))
+    # Preserve order while deduplicating
+    norm_ctrls = list(dict.fromkeys(norm_ctrls))
+
+    bbs, sds, pols = _default_axes(store, backbones, seeds, scorers)
+    folds, fold_meta = validate_group_fold_disjoint(store, bbs, sds, pols)
+    budgets_arr = np.asarray([float(b) for b in budgets], dtype=np.float64)
+    n_bb, n_seeds, n_budgets = len(bbs), len(sds), len(budgets_arr)
+    n_tracks = sum(len(fold_meta[f][0]) for f in folds)
+    n_groups = sum(len(np.unique(fold_meta[f][1])) for f in folds)
+
+    env_cache = {
+        (bb, pol): _envelope(*curve(store, bb, pol))
+        for pol in pols
+        for bb in bbs
+    }
+    orig_orders = {
+        f: np.stack(
+            [np.random.default_rng(1000 * o + f).permutation(len(fold_meta[f][0])) for o in range(orders)],
+            axis=0,
+        )[None, :, :]
+        for f in folds
+    }
+    orig_masks = {f: np.ones((1, len(fold_meta[f][0])), dtype=bool) for f in folds}
+
+    packed: dict[tuple[str, int], dict] = {}
+    for pol in pols:
+        for f in folds:
+            j_vals = {store[(bb, s, f, pol)]["calls"].shape[1] for bb in bbs for s in sds}
+            if len(j_vals) != 1:
+                raise ValueError(f"Inconsistent J for scorer={pol}, fold={f}: {j_vals}")
+            J = next(iter(j_vals))
+            N_f = len(fold_meta[f][0])
+            calls_arr = np.empty((n_bb, n_seeds, N_f, J), dtype=np.int16)
+            corr_arr = np.empty((n_bb, n_seeds, N_f, J), dtype=np.int8)
+            j0_arr = np.empty((n_bb, n_seeds, n_budgets), dtype=np.int64)
+            sc_mat = np.empty((n_bb, n_seeds, n_budgets, N_f), dtype=np.int16)
+            sa_mat = np.empty((n_bb, n_seeds, n_budgets, N_f), dtype=np.int8)
+            mc_mat = np.empty((n_bb, n_seeds, n_budgets, N_f), dtype=np.float64)
+            ma_mat = np.empty((n_bb, n_seeds, n_budgets, N_f), dtype=np.float64)
+            for bi, bb in enumerate(bbs):
+                for si, s in enumerate(sds):
+                    entry = store[(bb, s, f, pol)]
+                    calls_arr[bi, si] = entry["calls"]
+                    corr_arr[bi, si] = entry["corr"]
+                    for ki, B in enumerate(budgets_arr):
+                        j0 = initial_threshold_index(entry["calls_tr"], float(B))
+                        j0_arr[bi, si, ki] = j0
+                        sc_mat[bi, si, ki] = entry["calls"][:, j0]
+                        sa_mat[bi, si, ki] = entry["corr"][:, j0]
+                        mix_c, mix_a, _, _, _ = static_mix_matrices(entry, float(B))
+                        mc_mat[bi, si, ki] = mix_c
+                        ma_mat[bi, si, ki] = mix_a
+            packed[(pol, f)] = {
+                "calls_arr": calls_arr,
+                "corr_arr": corr_arr,
+                "j0_arr": j0_arr,
+                "sc_mat": sc_mat,
+                "sa_mat": sa_mat,
+                "mc_mat": mc_mat,
+                "ma_mat": ma_mat,
+            }
+
+    online_ctrls = [(m, e) for (m, e) in norm_ctrls if m not in ("static", "static_mix")]
+
+    def _eval_batch_for_pol(pol: str, batch_orders: dict[int, np.ndarray], batch_masks: dict[int, np.ndarray],
+                            n_tot: np.ndarray, bsz: int) -> dict[tuple[str, float], dict[str, np.ndarray]]:
+        st_c_sum = np.zeros((bsz, n_bb, n_seeds, n_budgets), dtype=np.float64)
+        st_a_sum = np.zeros((bsz, n_bb, n_seeds, n_budgets), dtype=np.float64)
+        mx_c_sum = np.zeros((bsz, n_bb, n_seeds, n_budgets), dtype=np.float64)
+        mx_a_sum = np.zeros((bsz, n_bb, n_seeds, n_budgets), dtype=np.float64)
+        for f in folds:
+            pk = packed[(pol, f)]
+            for b_i in range(bsz):
+                n_val = int(batch_masks[f][b_i].sum())
+                ti0 = batch_orders[f][b_i, 0, :n_val]
+                st_c_sum[b_i] += pk["sc_mat"][..., ti0].sum(axis=-1)
+                st_a_sum[b_i] += pk["sa_mat"][..., ti0].sum(axis=-1)
+                mx_c_sum[b_i] += pk["mc_mat"][..., ti0].sum(axis=-1)
+                mx_a_sum[b_i] += pk["ma_mat"][..., ti0].sum(axis=-1)
+
+        out: dict[tuple[str, float], dict[str, np.ndarray]] = {}
+        b_view = budgets_arr.reshape((1, 1, n_budgets))
+        for tag, c_sum, a_sum in (("static", st_c_sum, st_a_sum), ("static_mix", mx_c_sum, mx_a_sum)):
+            c_m = (c_sum / n_tot[:, None, None, None]).mean(axis=2)
+            a_m = (100.0 * a_sum / n_tot[:, None, None, None]).mean(axis=2)
+            e_m = 100.0 * np.abs(c_m - b_view) / b_view
+            iso_m = np.empty_like(a_m)
+            for bi, bb in enumerate(bbs):
+                c_env, a_env = env_cache[(bb, pol)]
+                iso_m[:, bi, :] = a_m[:, bi, :] - np.interp(c_m[:, bi, :], c_env, a_env)
+            out[(tag, 0.0)] = {"calls": c_m, "acc": a_m, "E": e_m, "iso": iso_m}
+
+        for mode, eta in online_ctrls:
+            pa_c_sum = np.zeros((bsz, orders, n_bb, n_seeds, n_budgets), dtype=np.float64)
+            pa_a_sum = np.zeros((bsz, orders, n_bb, n_seeds, n_budgets), dtype=np.float64)
+            for f in folds:
+                pk = packed[(pol, f)]
+                _, _, pc, pa = _replay_fold_batch(
+                    pk["calls_arr"], pk["corr_arr"], pk["j0_arr"],
+                    pk["sc_mat"], pk["sa_mat"], budgets_arr,
+                    batch_orders[f], batch_masks[f], eta,
+                    controller=mode, window_size=window_size, compute_static=False,
+                )
+                pa_c_sum += pc
+                pa_a_sum += pa
+            c_m = (pa_c_sum / n_tot[:, None, None, None, None]).mean(axis=(1, 3))
+            a_m = (100.0 * pa_a_sum / n_tot[:, None, None, None, None]).mean(axis=(1, 3))
+            e_m = 100.0 * np.abs(c_m - b_view) / b_view
+            iso_m = np.empty_like(a_m)
+            for bi, bb in enumerate(bbs):
+                c_env, a_env = env_cache[(bb, pol)]
+                iso_m[:, bi, :] = a_m[:, bi, :] - np.interp(c_m[:, bi, :], c_env, a_env)
+            out[(mode, eta)] = {"calls": c_m, "acc": a_m, "E": e_m, "iso": iso_m}
+        return out
+
+    # Original sample point estimates
+    orig_tot = np.array([float(n_tracks)], dtype=np.float64)
+    orig_res = {pol: _eval_batch_for_pol(pol, orig_orders, orig_masks, orig_tot, 1) for pol in pols}
+
+    # Bootstrap draws (shared across all controllers and policies)
+    all_keys = [("static", 0.0), ("static_mix", 0.0)] + [c for c in norm_ctrls if c not in (("static", 0.0), ("static_mix", 0.0))]
+    boot_res: dict[str, dict[tuple[str, float], dict[str, np.ndarray]]] = {}
+    if n_boot > 0:
+        for pol in pols:
+            boot_res[pol] = {
+                k: {m: np.empty((n_boot, n_bb, n_budgets), dtype=np.float64) for m in ("calls", "acc", "E", "iso")}
+                for k in all_keys
+            }
+        fold_groups = {
+            f: [np.flatnonzero(fold_meta[f][1] == g).astype(np.int64) for g in np.unique(fold_meta[f][1])]
+            for f in folds
+        }
+        rng = np.random.default_rng(boot_seed)
+        for start in range(0, n_boot, batch_size):
+            bsz = min(batch_size, n_boot - start)
+            batch_orders: dict[int, np.ndarray] = {}
+            batch_masks: dict[int, np.ndarray] = {}
+            n_tot = np.zeros(bsz, dtype=np.float64)
+            for f in folds:
+                if identity_draw:
+                    N_f = len(fold_meta[f][0])
+                    batch_orders[f] = np.broadcast_to(orig_orders[f], (bsz, orders, N_f)).copy()
+                    batch_masks[f] = np.ones((bsz, N_f), dtype=bool)
+                    n_tot += N_f
+                else:
+                    g_lists = fold_groups[f]
+                    G_f = len(g_lists)
+                    raw_streams = []
+                    lengths = np.empty(bsz, dtype=np.int64)
+                    for d in range(bsz):
+                        g_draw = rng.integers(0, G_f, size=G_f)
+                        base_tracks = np.concatenate([g_lists[gi] for gi in g_draw])
+                        L_df = len(base_tracks)
+                        lengths[d] = L_df
+                        n_tot[d] += L_df
+                        raw_streams.append(
+                            np.stack([base_tracks[rng.permutation(L_df)] for _ in range(orders)], axis=0)
+                        )
+                    L_max = int(lengths.max())
+                    orders_idx = np.zeros((bsz, orders, L_max), dtype=np.int64)
+                    valid_mask = np.zeros((bsz, L_max), dtype=bool)
+                    for d in range(bsz):
+                        L_df = int(lengths[d])
+                        orders_idx[d, :, :L_df] = raw_streams[d]
+                        valid_mask[d, :L_df] = True
+                    batch_orders[f] = orders_idx
+                    batch_masks[f] = valid_mask
+            for pol in pols:
+                bres = _eval_batch_for_pol(pol, batch_orders, batch_masks, n_tot, bsz)
+                for k in all_keys:
+                    for m in ("calls", "acc", "E", "iso"):
+                        boot_res[pol][k][m][start : start + bsz] = bres[k][m]
+
+    has_pace02 = ("pace", 0.02) in all_keys
+    rows = []
+    for pol in pols:
+        o_pol = orig_res[pol]
+        b_pol = boot_res.get(pol)
+        for mode, eta in norm_ctrls:
+            cur_o = o_pol[(mode, eta)]
+            cur_b = None if b_pol is None else b_pol[(mode, eta)]
+            st_o = o_pol[("static", 0.0)]
+            st_b = None if b_pol is None else b_pol[("static", 0.0)]
+            mx_o = o_pol[("static_mix", 0.0)]
+            mx_b = None if b_pol is None else b_pol[("static_mix", 0.0)]
+            p02_o = o_pol[("pace", 0.02)] if has_pace02 else None
+            p02_b = (None if b_pol is None else b_pol[("pace", 0.02)]) if has_pace02 else None
+
+            def _add_row(scope: str, bb_lbl: str, b_lbl, slc_o: tuple, slc_b_axis: tuple | None):
+                def _agg_o(arr):
+                    return float(arr[slc_o].mean())
+
+                def _agg_b(arr):
+                    return arr if slc_b_axis is None else arr[slc_b_axis].mean(axis=tuple(range(1, arr[slc_b_axis].ndim)))
+
+                # Extract per-draw 1D vector across requested slice
+                def _draw_vec(b_dict, key):
+                    if b_dict is None:
+                        return None
+                    a = b_dict[key]
+                    if scope == "config":
+                        return a[:, slc_o[1], slc_o[2]]
+                    if scope == "backbone_mean":
+                        return a[:, slc_o[1], :].mean(axis=1)
+                    return a.mean(axis=(1, 2))
+
+                d_st_o = _agg_o(st_o["E"]) - _agg_o(cur_o["E"])
+                d_mx_o = _agg_o(mx_o["E"]) - _agg_o(cur_o["E"])
+                d_p2_o = (_agg_o(p02_o["E"]) - _agg_o(cur_o["E"])) if p02_o is not None else np.nan
+
+                v_cur_e = _draw_vec(cur_b, "E")
+                v_cur_iso = _draw_vec(cur_b, "iso")
+                v_st_e = _draw_vec(st_b, "E")
+                v_mx_e = _draw_vec(mx_b, "E")
+                v_p2_e = _draw_vec(p02_b, "E") if p02_b is not None else None
+
+                e_lo, e_hi = _ci_bounds(v_cur_e)
+                iso_lo, iso_hi = _ci_bounds(v_cur_iso)
+                dst_lo, dst_hi = _ci_bounds(None if v_st_e is None else (v_st_e - v_cur_e))
+                dmx_lo, dmx_hi = _ci_bounds(None if v_mx_e is None else (v_mx_e - v_cur_e))
+                dp2_lo, dp2_hi = _ci_bounds(None if v_p2_e is None else (v_p2_e - v_cur_e))
+
+                rows.append({
+                    "dataset": dataset,
+                    "scope": scope,
+                    "backbone": bb_lbl,
+                    "scorer": pol,
+                    "budget": b_lbl,
+                    "controller": mode,
+                    "eta": float(eta),
+                    "n_tracks": int(n_tracks),
+                    "n_groups": int(n_groups),
+                    "n_seeds": int(n_seeds),
+                    "n_orders": int(orders),
+                    "n_boot": int(n_boot),
+                    "boot_seed": int(boot_seed),
+                    "calls": _agg_o(cur_o["calls"]),
+                    "acc": _agg_o(cur_o["acc"]),
+                    "violation_pct": _agg_o(cur_o["E"]),
+                    "violation_ci_low": e_lo,
+                    "violation_ci_high": e_hi,
+                    "iso_gap_pp": _agg_o(cur_o["iso"]),
+                    "iso_gap_ci_low": iso_lo,
+                    "iso_gap_ci_high": iso_hi,
+                    "dE_vs_static_est": d_st_o,
+                    "dE_vs_static_ci_low": dst_lo,
+                    "dE_vs_static_ci_high": dst_hi,
+                    "dE_vs_static_mix_est": d_mx_o,
+                    "dE_vs_static_mix_ci_low": dmx_lo,
+                    "dE_vs_static_mix_ci_high": dmx_hi,
+                    "dE_vs_pace02_est": d_p2_o,
+                    "dE_vs_pace02_ci_low": dp2_lo,
+                    "dE_vs_pace02_ci_high": dp2_hi,
+                    "d_acc_vs_static_est": _agg_o(cur_o["acc"]) - _agg_o(st_o["acc"]),
+                    "d_calls_vs_static_est": _agg_o(cur_o["calls"]) - _agg_o(st_o["calls"]),
+                })
+
+            for bi, bb in enumerate(bbs):
+                for ki, B in enumerate(budgets_arr):
+                    _add_row("config", bb, _budget_label(B), (0, bi, ki), None)
+                _add_row("backbone_mean", bb, "ALL", (0, bi, slice(None)), None)
+            _add_row("dataset_mean", "ALL", "ALL", (0, slice(None), slice(None)), None)
+
+    return pd.DataFrame(rows)
+
+
+def measure_overspend_decomposition(
+    store,
+    dataset: str,
+    budgets,
+    scorers,
+    backbones=None,
+    seeds=None,
+    eta: float = 0.02,
+    orders: int = 3,
+    controller: str = "pace",
+    order_mode: str = "shuffle",
+    class_map: dict | None = None,
+) -> pd.DataFrame:
+    """Exact overspend accounting decomposition:
+
+    mean(c) - B = B*(q0 - q_N)/(eta*N) + B*sum(d_low)/(eta*N) + B*sum(d_high)/(eta*N),
+    where d_i = q_{i+1} - (q_i - eta*(c_i - B)/B) (and d_i === 0 for dual_unclipped).
+    """
+    if controller == "dual":
+        controller = "dual_unclipped"
+    if controller not in ("pace", "dual_unclipped"):
+        raise ValueError(f"Unsupported controller for overspend decomposition: {controller}")
+    bbs, sds, pols = _default_axes(store, backbones, seeds, scorers)
+    folds, fold_meta = validate_group_fold_disjoint(store, bbs, sds, pols)
+    budgets_f = [float(b) for b in budgets]
+    n_orders_eff = 1 if order_mode == "chrono" else orders
+    perm_cache = {}
+    for o in range(n_orders_eff):
+        for f in folds:
+            tids_f, grp_f = fold_meta[f]
+            c_ids = None if class_map is None else np.asarray([class_map[t] for t in tids_f])
+            perm_cache[(o, f)] = make_order(tids_f, grp_f, f, o, mode=order_mode, class_ids=c_ids)
+
+    cfg_rows = []
+    eta_f = float(eta)
+    for pol in pols:
+        for bb in bbs:
+            for B in budgets_f:
+                sc_list, pc_list = [], []
+                ov_list, bnd_list, clow_mass_list, chigh_mass_list, ctot_mass_list = [], [], [], [], []
+                clow_pct_list, chigh_pct_list, at0_pct_list = [], [], []
+                dq_low_events, dc_low_events = [], []
+                max_id_err = 0.0
+                for s in sds:
+                    s_c = s_n = 0
+                    for f in folds:
+                        p = store[(bb, s, f, pol)]
+                        j0 = initial_threshold_index(p["calls_tr"], B)
+                        s_c += int(p["calls"][:, j0].astype(np.int64).sum())
+                        s_n += len(p["calls"])
+                    sc_list.append(s_c / s_n)
+
+                    for o in range(n_orders_eff):
+                        p_c = p_n = 0
+                        n_low = n_high = n_at0 = 0
+                        sum_bnd = sum_d_low = sum_d_high = 0.0
+                        for f in folds:
+                            p = store[(bb, s, f, pol)]
+                            calls = p["calls"]
+                            scale = calls.shape[1] - 1
+                            j0 = initial_threshold_index(p["calls_tr"], B)
+                            q0 = (j0 / scale) if scale > 0 else 0.0
+                            q = q0
+                            u = q0
+                            order = perm_cache[(o, f)]
+                            d_low_f = d_high_f = 0.0
+                            for i in order:
+                                j = int(round(q * scale))
+                                if q <= 1e-12:
+                                    n_at0 += 1
+                                c = int(calls[i, j])
+                                p_c += c
+                                p_n += 1
+                                err = (c - B) / B
+                                if controller == "pace":
+                                    q_raw = q - eta_f * err
+                                    if q_raw < 0.0:
+                                        q_next = 0.0
+                                        d_i = q_next - q_raw
+                                        n_low += 1
+                                        d_low_f += d_i
+                                        dq_low_events.append(d_i)
+                                        dc_low_events.append(B * d_i / eta_f)
+                                    elif q_raw > 1.0:
+                                        q_next = 1.0
+                                        d_i = q_next - q_raw
+                                        n_high += 1
+                                        d_high_f += d_i
+                                    else:
+                                        q_next = q_raw
+                                    q = q_next
+                                else:
+                                    u = u - eta_f * err
+                                    q = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+                            if controller == "pace":
+                                sum_bnd += q0 - q
+                                sum_d_low += d_low_f
+                                sum_d_high += d_high_f
+                            else:
+                                sum_bnd += q0 - u
+
+                        mean_c = p_c / p_n
+                        overspend = mean_c - B
+                        bnd_term = B * sum_bnd / (eta_f * p_n)
+                        low_term = B * sum_d_low / (eta_f * p_n)
+                        high_term = B * sum_d_high / (eta_f * p_n)
+                        tot_clip_term = low_term + high_term
+                        id_err = abs(overspend - (bnd_term + tot_clip_term))
+                        if id_err > max_id_err:
+                            max_id_err = id_err
+                        if id_err > 1e-9:
+                            raise AssertionError(
+                                f"Overspend identity failed ({dataset}, {pol}, {bb}, B={B}): err={id_err}"
+                            )
+
+                        pc_list.append(mean_c)
+                        ov_list.append(overspend)
+                        bnd_list.append(bnd_term)
+                        clow_mass_list.append(low_term)
+                        chigh_mass_list.append(high_term)
+                        ctot_mass_list.append(tot_clip_term)
+                        clow_pct_list.append(100.0 * n_low / p_n)
+                        chigh_pct_list.append(100.0 * n_high / p_n)
+                        at0_pct_list.append(100.0 * n_at0 / p_n)
+
+                ms = float(np.mean(sc_list))
+                mp = float(np.mean(pc_list))
+                ov_m = float(np.mean(ov_list))
+                bnd_m = float(np.mean(bnd_list))
+                low_m = float(np.mean(clow_mass_list))
+                high_m = float(np.mean(chigh_mass_list))
+                tot_m = float(np.mean(ctot_mass_list))
+                cfg_rows.append({
+                    "dataset": dataset,
+                    "scope": "config",
+                    "controller": controller,
+                    "scorer": pol,
+                    "backbone": bb,
+                    "budget": B,
+                    "eta": eta_f,
+                    "static_calls": ms,
+                    "online_calls": mp,
+                    "static_violation_pct": 100.0 * abs(ms - B) / B,
+                    "online_violation_pct": 100.0 * abs(mp - B) / B,
+                    "overspend_calls": ov_m,
+                    "boundary_term": bnd_m,
+                    "clipped_mass_low": low_m,
+                    "clipped_mass_high": high_m,
+                    "clipped_mass_total": tot_m,
+                    "clipped_share_abs_pct": (100.0 * abs(tot_m) / (abs(bnd_m) + abs(tot_m))) if (abs(bnd_m) + abs(tot_m)) > 1e-12 else 0.0,
+                    "clipped_share_overspend_pct": (100.0 * low_m / ov_m) if ov_m > 1e-9 else np.nan,
+                    "clip_low_pct": float(np.mean(clow_pct_list)),
+                    "clip_high_pct": float(np.mean(chigh_pct_list)),
+                    "at_zero_pct": float(np.mean(at0_pct_list)),
+                    "mean_dq_per_low_clip": float(np.mean(dq_low_events)) if dq_low_events else 0.0,
+                    "mean_dcalls_per_low_clip": float(np.mean(dc_low_events)) if dc_low_events else 0.0,
+                    "max_identity_err": max_id_err,
+                })
+
+    cfg_df = pd.DataFrame(cfg_rows)
+    agg_cols = [
+        "static_calls", "online_calls", "static_violation_pct", "online_violation_pct",
+        "overspend_calls", "boundary_term", "clipped_mass_low", "clipped_mass_high",
+        "clipped_mass_total", "clipped_share_abs_pct", "clipped_share_overspend_pct",
+        "clip_low_pct", "clip_high_pct", "at_zero_pct", "mean_dq_per_low_clip",
+        "mean_dcalls_per_low_clip", "max_identity_err",
+    ]
+    b_df = cfg_df.groupby(["dataset", "controller", "scorer", "budget", "eta"], as_index=False, sort=False)[agg_cols].mean()
+    b_df.insert(1, "scope", "budget_mean")
+    b_df["backbone"] = "ALL"
+
+    ds_df = cfg_df.groupby(["dataset", "controller", "scorer", "eta"], as_index=False, sort=False)[agg_cols].mean()
+    ds_df.insert(1, "scope", "dataset_mean")
+    ds_df["backbone"] = "ALL"
+    ds_df["budget"] = np.nan
+
+    for agg_df in (b_df, ds_df):
+        denom = agg_df["boundary_term"].abs() + agg_df["clipped_mass_total"].abs()
+        agg_df["clipped_share_abs_pct"] = np.where(denom > 1e-12, 100.0 * agg_df["clipped_mass_total"].abs() / denom, 0.0)
+        agg_df["clipped_share_overspend_pct"] = np.where(
+            agg_df["overspend_calls"] > 1e-9,
+            100.0 * agg_df["clipped_mass_low"] / agg_df["overspend_calls"],
+            np.nan,
+        )
+    return pd.concat([cfg_df, b_df[cfg_df.columns], ds_df[cfg_df.columns]], ignore_index=True)
